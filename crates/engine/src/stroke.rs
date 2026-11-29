@@ -982,6 +982,9 @@ const MOST_AHEAD: usize = 4096;
 /// include the end taper and the catch-up to where the pen lifted.
 #[derive(Clone, Debug)]
 pub struct StrokeBuilder {
+    midline: Option<Vec<Vec2>>,
+    diameter_limit: f32,
+    in_place: bool,
     brush: Brush,
     diameter: f32,
     pointer: Pointer,
@@ -1286,6 +1289,15 @@ impl StrokeBuilder {
         } else {
             f32::from(self.made_turns) * std::f32::consts::FRAC_PI_2
         }
+    }
+
+    /// Limit the diameter in canvas pixels after tilt and again after taper.
+    /// Select the limit before adding input. By default the device imposes no extra limit.
+    pub fn with_diameter_limit(mut self, limit: f32) -> Self {
+        if limit.is_finite() {
+            self.diameter_limit = limit.max(0.5);
+        }
+        self
     }
 
     /// The stroke drawn with the canvas shown at `points_per_pixel` screen points a canvas pixel:
@@ -1606,6 +1618,9 @@ impl StrokeBuilder {
         let roll_turns = brush.setting("input_style") >= 1.5;
         let roll_relative = brush.setting("relative_to_stroke") >= 0.5;
         StrokeBuilder {
+            midline: None,
+            diameter_limit: f32::INFINITY,
+            in_place: false,
             roll_turns,
             roll_relative,
             roll_from: None,
@@ -1756,10 +1771,35 @@ impl StrokeBuilder {
         self.placed.len()
     }
 
+    /// The stroke writes each stamp to its layer as it arrives. The start waits for a
+    /// heading and a settled start taper. Subsequent walks preserve the handed-out prefix.
+    /// Select this mode before adding input, and finish with [Self::finish_from].
+    pub fn in_place(mut self) -> Self {
+        self.in_place = true;
+        self
+    }
+
     /// Adds samples (canvas pixels) and returns the stamps they add. Non-finite samples are skipped.
     pub fn add(&mut self, samples: &[Sample]) -> Vec<Stamp> {
         if let Some(stamps) = self.add_outside(samples) {
             return stamps;
+        }
+        if self.in_place && !self.quiet {
+            self.add_quietly(samples);
+            if self.length <= 0.0 || self.start_open() {
+                return Vec::new();
+            }
+            let start = self.start_span();
+            let out = self
+                .placed
+                .get(self.kept..)
+                .unwrap_or_default()
+                .iter()
+                .map(|p| self.finish_stamp(p, start, None))
+                .collect::<Vec<_>>();
+            self.kept = self.placed.len();
+            self.bounds = out.iter().fold(self.bounds, |b, s| b.union(s.bounds()));
+            return out;
         }
         if self.held.is_some() && !self.quiet {
             return self.add_held(samples);
@@ -2172,6 +2212,14 @@ impl StrokeBuilder {
         line.placed.iter().map(|p| p.center - p.thrown).collect()
     }
 
+    /// Keep only the filtered midline, with no dab placement or taper run-on.
+    /// Select this mode before adding input. The points are read through [Self::path].
+    pub fn path_only(mut self) -> Self {
+        self.midline = Some(Vec::new());
+        self.outside = OutsideSlot(None);
+        self
+    }
+
     /// A builder walking this one's path alone, made before any input, for a stroke that fills
     /// what its path encloses: smoothed as this one is (streamline, stabilisation, motion
     /// filtering), its points as close as stamps can lie (about a pixel apart, whatever the
@@ -2188,6 +2236,9 @@ impl StrokeBuilder {
     /// Where the stroke's stamps lie on its path, before any jitter threw them, in order: the
     /// path as smoothed (see [`StrokeBuilder::fill_path`]).
     pub fn path(&self) -> Vec<Vec2> {
+        if let Some(points) = &self.midline {
+            return points.clone();
+        }
         self.placed.iter().map(|p| p.center - p.thrown).collect()
     }
 
@@ -3001,7 +3052,7 @@ impl StrokeBuilder {
     /// going, a few shrinking steps that turn on as it turned; how far it went (canvas pixels).
     fn run_on(&mut self, last: PathPoint, out: &mut Vec<Stamp>) -> f32 {
         let (Some(before), Some(last_input)) = (self.before_last[1], self.last_sample) else { return 0.0 };
-        if !self.classic() || self.taper().end <= 0.0 {
+        if self.midline.is_some() || !self.classic() || self.taper().end <= 0.0 {
             return 0.0;
         }
         let step = last_input.pos - before;
@@ -3047,6 +3098,22 @@ impl StrokeBuilder {
     /// As [`walk_to`](Self::walk_to), a piece of a stretch of input `whole` long (for how much
     /// a lean compresses), else a stretch of its own.
     fn walk_piece(&mut self, to: PathPoint, whole: Option<f32>, out: &mut Vec<Stamp>) {
+        if let Some(points) = &mut self.midline {
+            match self.head {
+                None => points.push(to.pos),
+                Some(from) => {
+                    let distance = from.pos.distance(to.pos);
+                    if !distance.is_finite() || distance <= 1e-4 {
+                        self.head = Some(PathPoint { pos: from.pos, ..to });
+                        return;
+                    }
+                    self.length += distance;
+                    points.push(to.pos);
+                }
+            }
+            self.head = Some(to);
+            return;
+        }
         if self.respaces() {
             let before = self.walk_state();
             self.walked.push(Walked { to, whole, now_ms: self.now_ms, before });
@@ -3149,7 +3216,7 @@ impl StrokeBuilder {
         // may be (the size controls' end, which its spacing sets): a pencil of a few pixels goes
         // broad as it lies down
         let most = (self.brush.most_size() * self.brush.size_unit() * self.scale.min(1.0)).max(drawn);
-        (drawn + self.tilt_growth(p)).min(most)
+        (drawn + self.tilt_growth(p)).min(most).min(self.diameter_limit)
     }
 
     /// How far the pen leans past where a tilt control at `theta` starts (see [`Tilt::reach`]);
@@ -3190,6 +3257,10 @@ impl StrokeBuilder {
         ((1.0 - compression) + compression * across * (across + long).max(0.0).sqrt()).clamp(0.0, 1.0)
     }
 
+    fn limit_thinning(&self, diameter: f32, thinned: f32) -> f32 {
+        if diameter * thinned > self.diameter_limit { self.diameter_limit / diameter } else { thinned }
+    }
+
     /// The plain distance to the next stamp: the spacing's share of the stamp's square by its
     /// shorter side (a flat stamp lies as close as its height says), and half a pixel more (and a
     /// little with the spacing).
@@ -3218,7 +3289,8 @@ impl StrokeBuilder {
             Some((after, before)) => (self.roundness_at(p) * after / before).clamp(0.05, MOST_ROUNDNESS),
             None => self.roundness_at(p),
         };
-        self.step_as(p, left.thinned, roundness)
+        let thinned = self.limit_thinning(self.diameter_at(p), left.thinned);
+        self.step_as(p, thinned, roundness)
     }
 
     /// Whether the tapers change the stamps' size, so how far apart they lie: the pieces of path
@@ -3228,7 +3300,7 @@ impl StrokeBuilder {
         let fades = self.pointer.has_pressure() && self.extras.taper_pressure > 0.0;
         let pressure_tapers = self.pressure_taper(0) > 0.0 || self.pressure_taper(1) > 0.0;
         let tapers = (t.start > 0.0 || t.end > 0.0) && (t.size > 0.0 || fades);
-        self.outside.0.is_none() && (tapers || pressure_tapers)
+        self.midline.is_none() && self.outside.0.is_none() && (tapers || pressure_tapers)
     }
 
     /// Where the walk along the path stands.
@@ -3306,7 +3378,7 @@ impl StrokeBuilder {
     /// those drawn for good where the end taper shows as the stroke is drawn (where it doesn't,
     /// it thins them once known).
     fn laid_for_good(&self) -> usize {
-        self.left_out + if self.end_shows() || self.end_held { self.kept } else { 0 }
+        self.left_out + if self.in_place || self.end_shows() || self.end_held { self.kept } else { 0 }
     }
 
     /// Lets go of the pieces of path walked that can't be walked again: those before the stamps
@@ -3463,7 +3535,7 @@ impl StrokeBuilder {
         // a gradual stroke's pixels each build up by their own share of the stamp (wet paint is
         // laid stamp by stamp as it is mixed, and a stroke laid in place takes the rule pixel by
         // pixel itself)
-        let overlap = if x.gradual { diameter / self.step(p) } else { 0.0 };
+        let overlap = if x.gradual && !self.in_place { diameter / self.step(p) } else { 0.0 };
         let shape = self.brush.shape.clone();
         let [count_by, count_jitter_by, lateral_by, linear_by, size_jitter_by, opacity_jitter_by, scatter_by] = [
             PC::Count,
@@ -3777,6 +3849,13 @@ impl StrokeBuilder {
     fn finish_stamp(&self, p: &Placed, start_span: f32, end: Option<(f32, f32)>) -> Stamp {
         let Tapered { size, alpha, thinned, round, grain_press } =
             self.tapered(p.distance, p.pressed, p.rest, p.speed_size, p.drawn_share, start_span, end);
+        let diameter = p.diameter * thinned;
+        let (diameter, thinned, size) = if diameter > self.diameter_limit {
+            let limited = self.diameter_limit / p.diameter;
+            (self.diameter_limit, limited, size.min(limited))
+        } else {
+            (diameter, thinned, size)
+        };
         let mut grain_press = grain_press.unwrap_or(p.grain_press);
         let roundness = match round {
             Some((after, before)) => (p.roundness * after / before).clamp(0.05, MOST_ROUNDNESS),
@@ -3803,7 +3882,7 @@ impl StrokeBuilder {
         Stamp {
             center,
             // a shape goes on showing on the quad that reaches past it however small it gets
-            radius: (p.diameter * thinned * 0.5).max(if self.brush.round_tip() { 0.25 } else { 0.01 }),
+            radius: (diameter * 0.5).max(if self.brush.round_tip() { 0.25 } else { 0.01 }),
             alpha: (p.alpha * alpha).clamp(0.0, 1.0),
             angle: p.angle,
             roundness,
@@ -3930,6 +4009,96 @@ mod tests {
     /// A stroke built quietly (as a shape dragged about is, its stamps all taken as it ends) ends
     /// with exactly the stamps it ends with built as a drawn stroke is: tapers, jitter, wet paint,
     /// a grain and a shape that follows the way, pressure and lean, along an exact path.
+    #[test]
+    fn path_only_walks_filtered_equal_time_input_without_placing_dabs() {
+        let mut samples = line(80, 240.0);
+        for (i, sample) in samples.iter_mut().enumerate() {
+            sample.time_ms = (i / 4) as f64 * 16.0;
+            sample.pos.y = (i as f32 * 0.11).sin() * 30.0;
+        }
+        let brush = Brush { streamline: 0.12, ..plain() };
+        let mut base = StrokeBuilder::new(brush, 30.0, Pointer::Stylus).path_only();
+        let mut embellished = plain();
+        embellished.streamline = 0.12;
+        embellished.spacing = 0.75;
+        embellished.shape.throw = 0.9;
+        embellished.pen_taper = Taper { start: 1.0, end: 0.8, size: 1.0, opacity: 1.0 };
+        embellished.set_setting("classic_taper", 1.0);
+        let mut path = StrokeBuilder::new(embellished, 90.0, Pointer::Stylus).path_only();
+        for batch in samples.chunks(4) {
+            assert!(base.add(batch).is_empty());
+            assert!(path.add(batch).is_empty());
+            assert_eq!(path.path(), base.path());
+        }
+        assert!(path.path().len() > 10);
+        assert!(base.finish().is_empty());
+        assert!(path.finish().is_empty());
+        assert_eq!(path.path(), base.path());
+        assert_eq!(path.path().last(), samples.last().map(|s| &s.pos));
+        assert!(path.placed.is_empty() && path.walked.is_empty());
+    }
+
+    #[test]
+    fn the_device_limit_caps_tilt_and_pressure_taper_growth() {
+        let cap = 64.0;
+        let mut brush = Brush {
+            pen_taper: Taper { start: 1.0, end: 0.0, size: 0.0, opacity: 0.0 },
+            pressure_size: -0.5,
+            ..plain()
+        };
+        brush.set_setting("pen_taper_pressure", 1.0);
+        brush.set_setting("size_tilt_angle", 0.1);
+        brush.tilt.size = 40.0 / (Tilt::reach(crate::brush::FLAT_TILT, 0.1) * brush.size_unit());
+        let samples: Vec<_> =
+            line(100, 200.0).into_iter().map(|s| Sample { tilt: crate::brush::FLAT_TILT, ..s }).collect();
+        let mut builder = StrokeBuilder::new(brush.clone(), cap, Pointer::Stylus);
+        let unlimited_live = builder.add(&samples);
+        let unlimited = builder.finish();
+        assert!(unlimited_live.iter().any(|s| s.radius * 2.0 > cap));
+        assert!(unlimited.iter().any(|s| s.radius * 2.0 > cap));
+        let mut builder = StrokeBuilder::new(brush, cap, Pointer::Stylus).with_diameter_limit(cap);
+        for stamps in [builder.add(&samples), builder.finish()] {
+            let max = stamps.iter().map(|s| s.radius * 2.0).fold(0.0, f32::max);
+            assert_eq!(max, cap);
+        }
+        // A pressure taper can expand the placed dab after the first cap has run.
+        let placed = builder.placed.first().unwrap();
+        let start = builder.start_span();
+        let end = builder.ended;
+        let taper = builder.tapered(
+            placed.distance,
+            placed.pressed,
+            placed.rest,
+            placed.speed_size,
+            placed.drawn_share,
+            start,
+            end,
+        );
+        assert!(placed.diameter * taper.thinned > cap);
+    }
+
+    #[test]
+    fn in_place_waits_for_heading_and_preserves_its_prefix_at_lift() {
+        let mut brush = plain();
+        brush.shape.follow = 1.0;
+        brush.touch_taper = Taper { start: 0.25, end: 0.5, size: 1.0, opacity: 1.0 };
+        let samples = line(100, 220.0);
+        let mut builder = StrokeBuilder::new(brush, 24.0, Pointer::Finger).in_place();
+        let mut laid = Vec::new();
+        assert!(builder.add_short_of_end(&samples[..1]).is_empty());
+        for batch in samples[1..].chunks(4) {
+            laid.extend(builder.add_short_of_end(batch));
+        }
+        assert!(!laid.is_empty());
+        assert_eq!(builder.laid_short_of_end(), Some(laid.len()));
+        let rest = builder.finish_from(laid.len());
+        assert!(!rest.is_empty());
+        assert!(rest.first().unwrap().distance > laid.last().unwrap().distance);
+        let full = builder.finish();
+        assert_eq!(&full[..laid.len()], &laid);
+        assert_eq!(&full[laid.len()..], &rest);
+    }
+
     #[test]
     fn a_stroke_built_quietly_ends_with_the_same_stamps() {
         let stock = |name: &str| crate::library::library().into_iter().flat_map(|s| s.brushes).find(|b| b.name == name);
