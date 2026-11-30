@@ -11,7 +11,8 @@
 use std::path::{Path, PathBuf};
 
 /// The files whose code or tables the pictures are drawn by.
-const DRAWING: [&str; 3] = ["../engine/src/textures.rs", "../engine/src/stock_tones.rs", "src/stand_ins.rs"];
+const DRAWING: [&str; 4] =
+    ["../engine/src/stand_ins.rs", "../engine/src/textures.rs", "../engine/src/stock_tones.rs", "src/stand_ins.rs"];
 
 /// The folders whose code a sample stroke is drawn by, and the file naming the libraries built
 /// with.
