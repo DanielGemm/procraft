@@ -1,12 +1,13 @@
 //! Our stand-ins for the stock shapes and grains brush files name (and the stock brushes draw
-//! with): how each is drawn, from our shapes and grains and the stock image's measurements. Kept
-//! apart from the rest of reading brush files because the big pictures made from them are kept on
-//! disk under a key made from this file (see core's `big_pictures.rs`): a change here draws them
-//! again.
+//! with): which of ours stands in for a stock image (chosen by its name, and for an unknown grain
+//! by the brush's own preview), and how each is drawn, from our shapes and grains and the stock
+//! image's measurements. Kept apart from the rest of reading brush files because the big pictures
+//! made from them are kept on disk under a key made from this file (see core's `big_pictures.rs`):
+//! a change here draws them again.
 
 use crate::brush::Source;
 use crate::brushfile::{Pick, StandIn};
-use crate::textures::{self, TEXTURE_SIZE, shape};
+use crate::textures::{self, TEXTURE_SIZE, grain, shape};
 
 /// The shape a stand-in for a stock one draws (see [`drawn_shape`]), its image drawn the first time
 /// it is wanted.
@@ -262,6 +263,231 @@ pub fn drawn_grain(s: &StandIn) -> (Option<u32>, Option<Source>) {
         None
     };
     (Some(i), source)
+}
+
+/// Our stand-in for the stock shape a brush file names `name`, chosen by what its name says: a tip
+/// printed in dots (where it was measured) as ours dotted on the same lattice.
+pub fn shape_stand_in(name: &str, inverted: bool) -> StandIn {
+    let key = textures::stock_key(name);
+    let measured = textures::stock_shape_rows_of(key, inverted).is_some()
+        && textures::stock_shape_cols_of(key, inverted).is_some()
+        && textures::stock_shape_tones_of(key, inverted).is_some();
+    let pick = match halftone_lattice(name) {
+        Some(lattice) if measured => Pick::Halftone(lattice),
+        _ => stock_stand_in(name),
+    };
+    StandIn { pick, key, inverted }
+}
+
+/// The lattice a stock tip printed in dots has its dots on, as [`textures::halftone_shape`] takes it
+/// (each set of rows as its cycles across and down the image), as measured; none for any other.
+pub fn halftone_lattice(name: &str) -> Option<[(f32, f32); 2]> {
+    let n = name.to_lowercase();
+    // its dots about 47 to the side, on rows turned 17 degrees and their crossing ones 109
+    n.contains("phoenix_secondary_shape").then_some([(-45.30, -13.85), (14.75, -42.60)])
+}
+
+/// Our stand-in for the stock shape `name`: our nearest shape, or the round tip at a hardness, or
+/// a small soft dot, or (blank) the whole square.
+pub fn stock_stand_in(name: &str) -> Pick {
+    let n = name.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| names(&n, w));
+    // the round tip's words as whole words of the name ("shard" is no hard tip, nor "penguin" a pen;
+    // a pen's glow is soft)
+    let words: Vec<&str> = n.split(|c: char| !c.is_alphanumeric()).collect();
+    let says = |these: &[&str]| these.iter().any(|w| words.contains(w));
+    if has(&["blank"]) {
+        Pick::Blank
+    } else if has(&["dots"]) {
+        // dots scattered over the stamp, whatever outline they fill
+        Pick::Ours(Some(stock_shape(&n)))
+    } else if has(&["oval"]) {
+        // a flat oval, not the round tip (as wide as its tones say, where they were measured)
+        Pick::Ours(Some(shape::SLIM_OVAL))
+    } else if says(&["point"]) {
+        // a small soft dot in the middle of the square, not a square of grain
+        Pick::Point
+    } else if has(&["medium-hard", "medium hard", "mediumhard"]) {
+        Pick::Round(0.75)
+    } else if says(&["hard", "pen", "solid", "round"]) && !has(&["soft", "ink", "rect", "glow"]) {
+        Pick::Round(0.95)
+    } else if has(&["medium"]) {
+        Pick::Round(0.5)
+    } else if has(&["ultra-soft", "ultra soft", "ultrasoft"]) {
+        Pick::Ours(Some(shape::ULTRA_SOFT_ROUND))
+    } else if has(&["soft", "air", "blur", "glow"]) {
+        Pick::Ours(Some(shape::SOFT_ROUND))
+    } else {
+        Pick::Ours(Some(stock_shape(&n)))
+    }
+}
+
+/// Whether the name `n` (lower case) says `word`: a word as the start of one of the name's words, or
+/// (five letters or more) as the end of one, so that "blotch" says blot and "wildgrass" grass but
+/// "fairy" doesn't say air nor "minke" ink; a phrase anywhere in it.
+fn names(n: &str, word: &str) -> bool {
+    if !word.chars().all(|c| c.is_ascii_alphabetic()) {
+        return n.contains(word);
+    }
+    n.split(|c: char| !c.is_alphanumeric()).any(|t| t.starts_with(word) || (word.len() >= 5 && t.ends_with(word)))
+}
+
+/// Our shape nearest a stock shape's name.
+pub fn stock_shape(n: &str) -> u32 {
+    // a tip named for a brush of its own ("Name_Shape", "Name_Secondary_Shape": a bird, a plant, a
+    // place) says nothing of what it is: the grainy square, taking its measured outline
+    let base = n.rsplit('/').next().unwrap_or(n);
+    let stem = base.rsplit_once('.').map_or(base, |(s, _)| s);
+    if stem.ends_with("_shape") && stem.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+        return shape::STOCK_GRAINY_SQUARE;
+    }
+    let table: &[(&[&str], u32)] = &[
+        // drawn things of their own
+        (&["scribble"], shape::SCRIBBLE),
+        // pictures drawn to as they are: splashes of water, a fine line across, hairs
+        (&["water-flicks"], shape::FLICKS),
+        (&["preset-spike"], shape::SPINDLE),
+        (&["artery-stubble"], shape::STUBBLE),
+        (&["lightning", "bolt"], shape::BOLT),
+        // a daisy's long narrow petals; any other flower's rounder ones
+        (&["artery-flower"], shape::DAISY),
+        (&["flower", "petal", "blossom"], shape::FLOWER),
+        (&["diamond", "crystal"], shape::DIAMOND),
+        (&["reticle"], shape::RING),
+        (&["spike"], shape::STOCK_LINE),
+        (&["tendril", "tentacle"], shape::STOCK_HOOK),
+        (&["pebble", "rocks", "limestone"], shape::STONE),
+        (&["square-dots", "square dots", "squaredots"], shape::STOCK_SQUARE_DOTS),
+        (&["dots"], shape::STOCK_DOTS),
+        (&["brick"], shape::BLOCK),
+        (&["spray", "mist", "aero", "speckle"], shape::SPRAY),
+        // a blob with paint running down from it
+        (&["drip"], shape::DRIP),
+        (&["splat", "flick", "spatter"], shape::SPLATTER),
+        (&["bristle", "fan", "hair", "fur"], shape::BRISTLES),
+        // a flat brush's whole stroke, its bristles' streaks in it
+        (&["flat-brush", "flat brush", "flatbrush"], shape::STOCK_FLAT_STROKE),
+        (&["flat", "chisel", "square brush"], shape::FLAT),
+        (&["dry", "streak", "scrape"], shape::DRY),
+        (&["chalk", "pastel", "crayon", "charcoal", "conte", "graphite", "pencil"], shape::STOCK_PASTEL),
+        (&["stamp", "dash", "impress"], shape::STOCK_DAB),
+        (&["dab", "paint", "acrylic", "oil", "gouache", "chunk", "rough"], shape::STOCK_CHUNK),
+        // a dried drop, its edge darker; a thick smear; a dab full of holes
+        (&["bleed"], shape::STOCK_BLEED),
+        (&["mess"], shape::STOCK_MESS),
+        (&["sponge"], shape::SPONGE),
+        (&["blot", "blob", "water", "wash", "stain", "ink"], shape::STOCK_BLOT),
+        (&["leaf", "foliage", "tree"], shape::LEAF),
+        (&["grass", "reed"], shape::GRASS),
+        (&["cloud", "fog", "smoke"], shape::CLOUD),
+        // one curved calligraphic stroke
+        (&["wind", "hook"], shape::STOCK_HOOK),
+        (&["wisp"], shape::WISP),
+        (&["star", "sparkle", "glint", "flare", "twinkle"], shape::SPARKLE),
+        (&["ring", "bokeh", "circle", "bubble"], shape::RING),
+        (&["square", "pixel", "block", "box", "rect"], shape::SQUARE),
+        (&["hatch", "line", "stripe"], shape::HATCH),
+        (&["noise", "grain", "grit", "sand", "texture"], shape::STOCK_GRAINY_DISC),
+    ];
+    // one we have no word for: grain filling the square, taking its outline from how its ink lies
+    table.iter().find(|(words, _)| words.iter().any(|w| names(n, w))).map_or(shape::STOCK_GRAINY_SQUARE, |(_, s)| *s)
+}
+
+/// What a brush's own preview (PNG) says of a stock grain we don't have, as measured from it (core's
+/// `preview_look` reads a preview's pixels into one, for [`grain_stand_in`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PreviewLook {
+    /// The stroke drawn faintly: its pixels on average under a third of the way to full, as a
+    /// stroke worn through by a dark grain is.
+    Faint,
+    /// The stroke's middle even, its pixels on average within a twentieth of its fullest (the
+    /// preview not wholly opaque): the grain about white.
+    Even,
+    Plain,
+}
+
+/// Our stand-in for the stock grain a brush file names `name`, chosen by what its name says (none
+/// for a blank one); one whose name says nothing we know by the brush's own preview, as `look`
+/// measured it: a dark speckle if it draws faintly, none if its middle draws evenly, else a light
+/// mottle.
+pub fn grain_stand_in(name: &str, inverted: bool, look: Option<PreviewLook>) -> StandIn {
+    let n = name.to_lowercase();
+    let unknown = || match look {
+        Some(PreviewLook::Faint) => Some(grain::SPECKLED),
+        // about white: as good as none
+        Some(PreviewLook::Even) => None,
+        _ => Some(grain::MOTTLED),
+    };
+    let image = if n.contains("blank") { None } else { named_grain(&n).map_or_else(unknown, Some) };
+    StandIn { pick: Pick::Ours(image), key: textures::stock_key(name), inverted }
+}
+
+/// Our grain nearest to a stock image named `n` (lower case), if its name says what it is.
+pub fn named_grain(n: &str) -> Option<u32> {
+    let table: &[(&[&str], u32)] = &[
+        // patterns named for the brushes that draw them (one of them has "stone" in its name):
+        // ours drawn to the same proportions
+        (&["homestead_grain"], grain::GRAPH_PAPER),
+        (&["ironstone_grain"], grain::DOT_GRID),
+        (&["snow_daisy_grain"], grain::DOTTED_STAR),
+        (&["brush-preset-diagonal"], grain::DIAGONAL_STRIPES),
+        (&["tessellated"], grain::LABYRINTH),
+        (&["brush-preset-grid"], grain::FINE_GRID),
+        (&["dof-dots-light"], grain::SOFT_DOTS),
+        (&["recycled"], grain::RECYCLED),
+        (&["brush-preset-cubes"], grain::CUBES),
+        (&["brush-preset-floral"], grain::SCROLLS),
+        (&["leopard"], grain::SPOTS),
+        // a round tip read as a grain: a disc a tile
+        (&["brush-preset-hard"], grain::DISC),
+        // a canvas painted over with oil, its weave hidden: smooth streaks and blotches, stood in
+        // as the noise of the stock image's own octaves
+        (&["oil-canvas"], grain::WASH),
+        // a canvas painted on: rough, its weave showing through patches of paint
+        (&["canvas"], grain::ROUGH_CANVAS),
+        (&["weave", "burlap", "cloth", "fabric"], grain::WEAVE),
+        (&["linen"], grain::LINEN),
+        (&["denim", "twill"], grain::TWILL),
+        (&["wood"], grain::WOOD),
+        // a wall's rough, pitted face (no joints between bricks, which would cut a stroke into
+        // pieces along them)
+        (&["concrete", "stone", "rock", "wall", "asphalt", "brick"], grain::CONCRETE),
+        (&["halftone", "dot"], grain::HALFTONE),
+        (&["hatch"], grain::HATCHING),
+        (&["crumple", "crease", "fold"], grain::CRUMPLED),
+        (&["stipple"], grain::STIPPLE),
+        // water lit from above: light refracted into a web of bright lines on the dark
+        (&["refract", "caustic"], grain::CAUSTICS),
+        // a sea's face: long bright ripples running across, as our wood's rings do (not its foam)
+        (&["artery-ocean", "ripple"], grain::WOOD),
+        (&["wash", "water", "wet"], grain::WASH),
+        // ink dried in patches, most of it bare
+        (&["dry"], grain::DRY_PATCHES),
+        // light, flecked with fine spray
+        (&["spray"], grain::SPRAYED),
+        (&["marble"], grain::MARBLE),
+        (&["cell", "organic"], grain::CELLS),
+        (&["scale"], grain::SCALES),
+        (&["hex", "honeycomb"], grain::HEXAGONS),
+        (&["leather", "skin"], grain::LEATHER),
+        // bark chips heaped every way, of every size (not a trunk's furrows): stood in as the
+        // noise of the stock image's own octaves
+        (&["brush-preset-bark"], grain::WASH),
+        (&["bark"], grain::BARK),
+        (&["rust"], grain::RUST),
+        (&["scratch"], grain::SCRATCHES),
+        // a sheet of paper: a worn, light one, or crumpled
+        (&["dirty-paper", "dirty paper", "worn-paper", "worn paper"], grain::WORN),
+        // cardboard as it is pressed in (turned over, its ridges dark): as fine and as dark as
+        // the sheet
+        (&["paper", "cardboard"], grain::SHEET),
+        (&["grunge", "dirt", "dust", "dirty"], grain::GRUNGE),
+        (&["fibre", "fiber", "hair", "straw"], grain::FIBRE),
+        (&["sand", "grit"], grain::SAND),
+        (&["noise", "static"], grain::FINE_NOISE),
+        (&["charcoal", "willow", "chalk", "pastel", "rough", "coarse", "corse"], grain::CHARCOAL),
+    ];
+    table.iter().find(|(words, _)| words.iter().any(|w| n.contains(w))).map(|(_, g)| *g)
 }
 
 #[cfg(test)]
