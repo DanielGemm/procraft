@@ -58,6 +58,7 @@ pub mod reference_window;
 pub mod selection;
 mod shared_list;
 pub mod sqlite;
+pub mod stand_ins;
 mod stock_spectra;
 mod stock_tones;
 pub mod stroke;

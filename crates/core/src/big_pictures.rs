@@ -876,6 +876,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut key = 0xcbf2_9ce4_8422_2325u64;
         for path in [
+            "../engine/src/stand_ins.rs",
             "../engine/src/textures.rs",
             "../engine/src/stock_tones.rs",
             "../engine/src/stock_spectra.rs",
