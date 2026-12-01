@@ -1304,11 +1304,12 @@ impl StrokeBuilder {
         self
     }
 
-    /// The stroke drawn with the canvas shown at `points_per_pixel` screen points a canvas pixel:
-    /// the speed dynamics go by how fast the pen moves on screen.
+    /// The stroke drawn with the canvas shown at `points_per_pixel` screen points a canvas pixel,
+    /// read `speed_scale` times as large: both the speed dynamics and the evening of a line read in
+    /// whole points go by the pen's pace and spacing on that screen.
     pub fn seen_at(mut self, points_per_pixel: f32) -> StrokeBuilder {
         if points_per_pixel.is_finite() && points_per_pixel > 0.0 {
-            self.points_per_pixel = points_per_pixel;
+            self.points_per_pixel = points_per_pixel * self.extras.speed_scale;
         }
         self
     }
@@ -2574,7 +2575,7 @@ impl StrokeBuilder {
             (p.pos.distance(from), frames)
         });
         if let Some((moved, frames)) = gone {
-            let moved = moved * self.points_per_pixel / frames * self.extras.speed_scale;
+            let moved = moved * self.points_per_pixel / frames;
             let scale = self.input.speed_distance.clamp(0.25, 1.0);
             let over = (moved - SLOW * scale) / (SPAN * scale);
             let now = if over > 0.0 && !self.steady { over.sqrt().min(1.0) } else { 0.0 };
@@ -4636,7 +4637,10 @@ mod tests {
                 .collect();
             let mut s = StrokeBuilder::new(b, 40.0, Pointer::Stylus).seen_at(zoom);
             s.add(&samples);
-            s.finish().iter().map(|s| (s.radius, s.alpha)).collect::<Vec<(f32, f32)>>()
+            s.finish()
+                .iter()
+                .map(|s| (s.center.x, s.center.y, s.radius, s.alpha))
+                .collect::<Vec<(f32, f32, f32, f32)>>()
         };
         // 1 is the brush as it was
         assert_eq!(stamps(None, 1.0), stamps(Some(1.0), 1.0));
