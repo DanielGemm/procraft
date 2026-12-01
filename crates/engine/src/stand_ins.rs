@@ -166,8 +166,9 @@ const SHAPE: u8 = 0;
 const GRAIN: u8 = 1;
 
 /// A stand-in drawn, as what it is drawn from tells it apart from any other (and the side it is
-/// held at, so a `TEXTURE_SIZE` picture and a bigger one don't share a cache entry).
-type DrawnKey = (u8, u64, bool, [u32; 4], usize);
+/// held at, and how many periods its pattern repeats across it, so a `TEXTURE_SIZE` picture and a
+/// bigger one don't share a cache entry, nor a pattern drawn once and one drawn four times).
+type DrawnKey = (u8, u64, bool, [u32; 4], usize, u32);
 
 /// The stand-ins made already, while a brush holds them: brushes standing in for the same stock
 /// image share its pixels, drawn once, rather than each drawing and holding its own.
@@ -176,13 +177,26 @@ static DRAWN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<Dra
 
 /// Stand-in `s` (a shape or a grain, `kind`), its image what `draw` draws at a side (`base` square
 /// the first time it is wanted, and `most` a side for its big picture), or another brush's for the
-/// same; known by what it is drawn from and its `base` side, and as standing in for the stock image
-/// `s` is for.
+/// same; known by what it is drawn from, its `base` side and its `periods`, and as standing in for
+/// the stock image `s` is for.
 fn drawn(
     kind: u8,
     s: &StandIn,
     base: usize,
     most: usize,
+    draw: impl Fn(usize) -> Option<Vec<u8>> + Send + Sync + 'static,
+) -> Source {
+    drawn_with_periods(kind, s, base, most, 1, draw)
+}
+
+/// [`drawn`] with its pattern repeating `periods` times across its tile: a stand-in drawn with
+/// more periods is its own picture, held apart from the one drawn with one.
+fn drawn_with_periods(
+    kind: u8,
+    s: &StandIn,
+    base: usize,
+    most: usize,
+    periods: u32,
     draw: impl Fn(usize) -> Option<Vec<u8>> + Send + Sync + 'static,
 ) -> Source {
     let pick = match s.pick {
@@ -192,9 +206,11 @@ fn drawn(
         Pick::Halftone([(a, b), (c, d)]) => [a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()],
         Pick::Point => [4, 0, 0, 0],
     };
-    let key: DrawnKey = (kind, s.key, s.inverted, pick, base);
-    // its id: FNV-1a of what it is drawn from, and the side it is held at
-    let words = [u64::from(kind), s.key, u64::from(s.inverted), base as u64].into_iter().chain(pick.map(u64::from));
+    let key: DrawnKey = (kind, s.key, s.inverted, pick, base, periods);
+    // its id: FNV-1a of what it is drawn from, the side it is held at and its periods
+    let words = [u64::from(kind), s.key, u64::from(s.inverted), base as u64, u64::from(periods)]
+        .into_iter()
+        .chain(pick.map(u64::from));
     let id = words
         .flat_map(u64::to_le_bytes)
         .fold(0x6c62_272e_07bb_0142u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
@@ -243,7 +259,18 @@ pub fn drawn_grain(s: &StandIn) -> (Option<u32>, Option<Source>) {
 /// (measured smaller, the stock image's fine lines and dots go grey, which would take the pattern's
 /// contrast).
 pub fn drawn_grain_at(s: &StandIn, base: usize) -> (Option<u32>, Option<Source>) {
-    let Pick::Ours(Some(i)) = s.pick else { return (None, None) };
+    let (index, source, _) = drawn_grain_at_periods(s, base, 1);
+    (index, source)
+}
+
+/// [`drawn_grain_at`] with the pattern repeating `periods` times across its tile, as
+/// [`textures::grain_at_periods`] draws it: the grain finer by that many times, still tiling, its
+/// texels that many times finer than the stock image's (for a tile `periods` times as big on the
+/// canvas, the same feature size there). Returns the periods it was drawn with: 1 where the grain's
+/// marks are laid out at fixed places on the tile and can't be drawn finer
+/// ([`textures::grain_supports_periods`]).
+pub fn drawn_grain_at_periods(s: &StandIn, base: usize, periods: u32) -> (Option<u32>, Option<Source>, u32) {
+    let Pick::Ours(Some(i)) = s.pick else { return (None, None, 1) };
     let (key, inverted) = (s.key, s.inverted);
     let invert = move |mut pixels: Vec<u8>| {
         if inverted {
@@ -252,29 +279,35 @@ pub fn drawn_grain_at(s: &StandIn, base: usize) -> (Option<u32>, Option<Source>)
         pixels
     };
     let tones = textures::stock_grain_tones_of(key);
-    let source = if textures::drawn_by_octaves(i)
+    let (source, periods) = if textures::drawn_by_octaves(i)
         && let (Some((width, octaves)), Some(tones)) = (textures::stock_grain_octaves_of(key), tones)
     {
         // a paper or a wash: noise as strong at each size as the stock image is, with its tones
         // (tiled as a share of that image is, its texels that image's pixels at a thousand a side;
         // a big picture too, its texels the image's own pixels, for one that has more)
+        let periods = periods.max(1);
         let most = sharpest(Some((width * textures::OCTAVE_SHARE).round() as usize));
-        Some(drawn(GRAIN, s, base, most, move |side| Some(invert(textures::octave_grain_at(&octaves, &tones, side)))))
+        let source = drawn_with_periods(GRAIN, s, base, most, periods, move |side| {
+            Some(invert(textures::octave_grain_at_periods(&octaves, &tones, side, periods)))
+        });
+        (Some(source), periods)
     } else if i < textures::GRAIN_COUNT && (textures::drawn_to_stock_size(i) || tones.is_some()) {
         // a big picture too, the size of the stock image's own, where ours shows more so
+        let periods = if textures::grain_supports_periods(i) { periods.max(1) } else { 1 };
         let most = if textures::grain_sharpens(i) { sharpest(textures::stock_grain_side(key)) } else { TEXTURE_SIZE };
-        Some(drawn(GRAIN, s, base, most, move |side| {
-            let pattern = textures::grain_at(i, side)?;
+        let source = drawn_with_periods(GRAIN, s, base, most, periods, move |side| {
+            let pattern = textures::grain_at_periods(i, side, periods)?;
             let pixels = match tones.filter(|_| !textures::drawn_to_stock_size(i)) {
                 Some(tones) => textures::retoned(&pattern, &tones, &textures::TONE_SHARES),
                 None => pattern,
             };
             Some(invert(pixels))
-        }))
+        });
+        (Some(source), periods)
     } else {
-        None
+        (None, 1)
     };
-    (Some(i), source)
+    (Some(i), source, periods)
 }
 
 /// Our stand-in for the stock shape a brush file names `name`, chosen by what its name says: a tip
@@ -615,5 +648,46 @@ mod tests {
             let difference = mean(&coarse_of(&down), &coarse_of(&small));
             assert!(difference <= 8, "grain {index} differs by {difference} on average, coarsely");
         }
+    }
+
+    /// A stand-in can be drawn with its pattern repeating four times across its 1024 tile: a finer
+    /// grain of the same kind, still tiling, told apart from the one drawn with one.
+    #[test]
+    fn a_stand_in_can_be_drawn_with_four_periods() {
+        let grain = grain_stand_in(DIRTY_PAPER, false, None);
+        let (Some(index), Some(four), periods) = drawn_grain_at_periods(&grain, 1024, 4) else {
+            panic!("a worn grain has a stand-in drawn with four periods")
+        };
+        assert_eq!((index, periods), (grain::WORN, 4));
+        let four = four.pixels.shared();
+        assert_eq!(four.len(), 1024 * 1024);
+        let (_, Some(one), periods) = drawn_grain_at_periods(&grain, 1024, 1) else { panic!("a worn grain") };
+        assert_eq!(periods, 1);
+        assert_ne!(four.as_slice(), one.pixels.shared().as_slice(), "four periods are not the one tile again");
+        // the left column continues from the right as any column does from its neighbour
+        let n = 1024;
+        let step = |a: usize, b: usize| -> u32 {
+            (0..n).map(|j| u32::from(four[j * n + a].abs_diff(four[j * n + b]))).sum::<u32>() / n as u32
+        };
+        let inside = (1..n).map(|i| step(i - 1, i)).sum::<u32>() / (n as u32 - 1);
+        let seam = step(n - 1, 0);
+        assert!(seam <= inside * 3 / 2 + 6, "seam {seam}, inside {inside}");
+    }
+
+    /// A grain whose marks are laid out at fixed places on the tile is drawn with one period
+    /// whatever is asked: its stand-in says so (Vellum scales the tile by that).
+    #[test]
+    fn a_grain_that_cannot_repeat_is_drawn_with_one_period() {
+        let fixed =
+            StandIn { pick: Pick::Ours(Some(grain::DISC)), key: textures::stock_key(DIRTY_PAPER), inverted: false };
+        let (Some(index), Some(source), periods) = drawn_grain_at_periods(&fixed, 1024, 4) else {
+            panic!("a disc has a stand-in")
+        };
+        assert_eq!((index, periods), (grain::DISC, 1));
+        assert_eq!(source.pixels.shared().as_slice(), textures::grain_at(grain::DISC, 1024).unwrap());
+        assert!(!textures::grain_supports_periods(grain::DISC));
+        assert!(!textures::grain_supports_periods(grain::GRAPH_PAPER));
+        assert!(textures::grain_supports_periods(grain::WORN));
+        assert_eq!(textures::grain_at_periods(grain::DISC, 1024, 4), None);
     }
 }

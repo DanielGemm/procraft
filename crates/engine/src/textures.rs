@@ -211,6 +211,70 @@ pub fn grain_at(index: u32, side: usize) -> Option<Vec<u8>> {
     sharper_side(side).then(|| draw_grain(index, side)).flatten()
 }
 
+/// Grain `index` drawn `side` pixels across with its pattern repeating `periods` times across it,
+/// still tiling: the same grain with `periods` times as many cells, fibres or dots in it, each a
+/// `periods`th of the tile, rather than the one tile repeated. `periods` 1 is [`grain_at`] exactly,
+/// and `periods` a power of two from [`TEXTURE_SIZE`]'s one up to `side` / [`TEXTURE_SIZE`] keeps
+/// every feature at a texel or more. None for a grain whose marks are laid out at fixed places on
+/// the tile rather than read at a frequency ([`grain_supports_periods`]), nor for a side not a
+/// power of two from [`TEXTURE_SIZE`] up to [`SHARPEST`] when `periods` is more than 1.
+pub fn grain_at_periods(index: u32, side: usize, periods: u32) -> Option<Vec<u8>> {
+    if periods <= 1 {
+        return grain_at(index, side);
+    }
+    if !grain_supports_periods(index) || !(side == TEXTURE_SIZE || sharper_side(side)) {
+        return None;
+    }
+    draw_grain_periods(index, side, periods)
+}
+
+/// Whether our grain `index` can be drawn with more periods across its tile (see
+/// [`grain_at_periods`]): one whose pattern is noise, fibres, cells or a lattice read at a
+/// frequency, which drawn at `periods` times the frequency is that pattern finer rather than the
+/// same marks again. None of those laid out at fixed places on the tile (a disc, a scroll, a cube,
+/// graph paper, a dot grid, a star, a labyrinth, scratches, soft dots), nor the grains of noise a
+/// texel across ([`noise_of`]), which have no finer pattern in them to draw at that side.
+pub fn grain_supports_periods(index: u32) -> bool {
+    matches!(
+        index,
+        grain::PAPER
+            | grain::COARSE
+            | grain::WEAVE
+            | grain::FIBRE
+            | grain::LINEN
+            | grain::WASH
+            | grain::CONCRETE
+            | grain::HALFTONE
+            | grain::HATCHING
+            | grain::CRUMPLED
+            | grain::STIPPLE
+            | grain::WOOD
+            | grain::BRICK
+            | grain::SCALES
+            | grain::CELLS
+            | grain::MARBLE
+            | grain::STRIPES
+            | grain::GRUNGE
+            | grain::SAND
+            | grain::HEXAGONS
+            | grain::CAUSTICS
+            | grain::LEATHER
+            | grain::BARK
+            | grain::TWILL
+            | grain::RUST
+            | grain::CHECKER
+            | grain::SPECKLE
+            | grain::DIAGONAL_STRIPES
+            | grain::FINE_GRID
+            | grain::CHARCOAL
+            | grain::RECYCLED
+            | grain::WORN
+            | grain::ROUGH_CANVAS
+            | grain::DRY_PATCHES
+            | grain::SPOTS
+    )
+}
+
 /// Whether `side` is one our shapes and grains are drawn sharper at.
 fn sharper_side(side: usize) -> bool {
     side.is_power_of_two() && side > TEXTURE_SIZE && side <= SHARPEST
@@ -265,6 +329,41 @@ fn zoom_of(side: usize) -> f32 {
 /// for at `side`: one more each time the side doubles, so that its finest stays about a texel.
 fn octaves_more(side: usize) -> u32 {
     (side / TEXTURE_SIZE).max(1).ilog2()
+}
+
+/// [`octaves_more`] for a pattern repeating `periods` times across the tile: as many fewer octaves
+/// as that many times the tile's cells, so that the finest stays about a texel (more periods at the
+/// same side would put its finest under one).
+fn octaves_more_periods(side: usize, periods: u32) -> u32 {
+    octaves_more(side).saturating_sub(periods.max(1).ilog2())
+}
+
+std::thread_local! {
+    /// How many times the pattern being drawn repeats across its tile (see [`grain_at_periods`]):
+    /// 1 unless a caller asks for more. The noise lattices read it so that they wrap round at the
+    /// tile's edge still (every tile's own wrap) while repeating as often as asked.
+    static PERIODS: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+}
+
+/// How many periods the pattern being drawn repeats across its tile (see [`PERIODS`]).
+fn periods_now() -> u32 {
+    PERIODS.with(std::cell::Cell::get)
+}
+
+/// Sets [`PERIODS`] for as long as it is held, giving back the number it had before.
+struct PeriodsScope(u32);
+
+impl PeriodsScope {
+    /// Sets [`PERIODS`] to `periods` (at least one) until this is dropped.
+    fn new(periods: u32) -> PeriodsScope {
+        PeriodsScope(PERIODS.with(|cell| cell.replace(periods.max(1))))
+    }
+}
+
+impl Drop for PeriodsScope {
+    fn drop(&mut self) {
+        PERIODS.with(|periods| periods.set(self.0));
+    }
 }
 
 /// The shares of a grain at which [`stock_grain_tones`] gives its values: none, 5%, 10%, a
@@ -985,17 +1084,25 @@ pub fn octave_grain(amplitudes: &[f32; OCTAVES], tones: &[u8; 9]) -> Vec<u8> {
 /// to its texels (see [`octaves_more`]), each half as strong as the one above (as [`fbm_finer`]'s),
 /// from its finest: a big picture for a tile whose stock image has more pixels than ours texels.
 pub fn octave_grain_at(amplitudes: &[f32; OCTAVES], tones: &[u8; 9], side: usize) -> Vec<u8> {
+    octave_grain_at_periods(amplitudes, tones, side, 1)
+}
+
+/// [`octave_grain_at`] with its pattern repeating `periods` times across the tile, as
+/// [`grain_at_periods`] draws a grain: the same octaves finer by that many times, its finest staying
+/// about a texel (so none of the finer octaves a bigger side would add).
+pub fn octave_grain_at_periods(amplitudes: &[f32; OCTAVES], tones: &[u8; 9], side: usize, periods: u32) -> Vec<u8> {
+    let periods = periods.max(1);
     let finest = amplitudes.first().copied().unwrap_or(0.0);
     // each octave's cells across the tile, its seed and its strength
-    let finer =
-        (1..=octaves_more(side)).map(|k| (TEXTURE_SIZE << k, OCTAVES as u32 + k, finest * 0.5f32.powi(k as i32)));
+    let finer = (1..=octaves_more_periods(side, periods))
+        .map(|k| (TEXTURE_SIZE << k, OCTAVES as u32 + k, finest * 0.5f32.powi(k as i32)));
     let octaves: Vec<(usize, u32, f32)> = (0..)
         .zip(amplitudes)
         .map(|(octave, &amplitude)| ((TEXTURE_SIZE >> octave).max(1), octave, amplitude))
         .chain(finer)
         .filter(|&(_, _, amplitude)| amplitude > 0.0)
         .collect();
-    let raw = values_field(side, |x, y| {
+    let raw = values_field_periods(side, periods, |x, y| {
         octaves
             .iter()
             .map(|&(cells, octave, amplitude)| {
@@ -2064,18 +2171,33 @@ fn respread(pixels: &[u8], spread: &[(f32, f32)]) -> Vec<u8> {
 /// Our grain `index` drawn `side` pixels across, tiling; none past the last. Bigger than
 /// [`TEXTURE_SIZE`], it is the same tile, sharper (see [`zoom_of`] and [`octaves_more`]).
 fn draw_grain(index: u32, side: usize) -> Option<Vec<u8>> {
+    draw_grain_periods(index, side, 1)
+}
+
+/// [`draw_grain`] with its pattern repeating `periods` times across the tile (see
+/// [`grain_at_periods`]): the same lattices, fibres and cells `periods` times as many across it,
+/// and the fine octaves a bigger side would add `periods` times fewer, so its finest stays about a
+/// texel.
+fn draw_grain_periods(index: u32, side: usize, periods: u32) -> Option<Vec<u8>> {
+    let periods = periods.max(1);
+    let _periods = PeriodsScope::new(periods);
     if let Some((from, make)) = grain_from(index) {
-        return Some(make(&draw_grain(from, side)?));
+        return Some(make(&draw_grain_periods(from, side, periods)?));
     }
     if let Some((raw, finish)) = noise_of(index) {
+        if periods > 1 {
+            return None;
+        }
         let small = finish(&raw);
         return Some(if side > TEXTURE_SIZE { finer_noise(&raw, &small, side, 7001 + index * 31) } else { small });
     }
     let zoom = zoom_of(side);
-    let more = octaves_more(side);
+    let more = octaves_more_periods(side, periods);
     Some(match index {
-        grain::PAPER => field(side, |x, y| contrast(fbm_finer(x * 32.0, y * 32.0, 32, 4, more, 101), 1.6)),
-        grain::COARSE => field(side, |x, y| {
+        grain::PAPER => {
+            field_periods(side, periods, |x, y| contrast(fbm_finer(x * 32.0, y * 32.0, 32, 4, more, 101), 1.6))
+        }
+        grain::COARSE => field_periods(side, periods, |x, y| {
             // fine fibres crossing both ways, light with darker threads between (as a charcoal
             // paper's tooth lets paint through)
             let along = fbm_xy_finer(x * 128.0, y * 48.0, (128, 48), 3, more, 202);
@@ -2084,7 +2206,7 @@ fn draw_grain(index: u32, side: usize) -> Option<Vec<u8>> {
             let dark = ((COARSE_LIGHT - n) * COARSE_DEPTH).max(0.0);
             0.97 - dark
         }),
-        grain::WEAVE => field(side, |x, y| {
+        grain::WEAVE => field_periods(side, periods, |x, y| {
             // horizontal and vertical threads, crossing over and under in a checker
             let across = 0.5 + 0.5 * (y * TAU * 16.0).sin();
             let down = 0.5 + 0.5 * (x * TAU * 16.0).sin();
@@ -2092,14 +2214,14 @@ fn draw_grain(index: u32, side: usize) -> Option<Vec<u8>> {
             let n = fbm_finer(x * 64.0, y * 64.0, 64, 2, more, 303);
             (across + (down - across) * over) * 0.8 + 0.2 * n
         }),
-        grain::FIBRE => field(side, |x, y| {
+        grain::FIBRE => field_periods(side, periods, |x, y| {
             contrast(
                 0.6 * fbm_finer(x * 64.0, y * 4.0, 64, 3, more, 404)
                     + 0.4 * fbm_finer(x * 4.0, y * 64.0, 4, 3, more, 505),
                 1.8,
             )
         }),
-        grain::LINEN => field(side, |x, y| {
+        grain::LINEN => field_periods(side, periods, |x, y| {
             // uneven threads: their thickness wanders
             let across = value_noise(x * 4.0, y * 4.0, 4, 601);
             let down = value_noise(x * 4.0, y * 4.0, 4, 607);
@@ -2108,36 +2230,36 @@ fn draw_grain(index: u32, side: usize) -> Option<Vec<u8>> {
                 + 0.25 * ((x * 24.0 + down * 1.5) * std::f32::consts::TAU).sin();
             contrast(threads * 0.8 + 0.2 * fbm_finer(x * 32.0, y * 32.0, 32, 2, more, 613), 1.6)
         }),
-        grain::WASH => field(side, |x, y| {
+        grain::WASH => field_periods(side, periods, |x, y| {
             // broad pools of pigment, granulated
             let pools = fbm(x * 4.0, y * 4.0, 4, 3, 701);
             let grains = fbm_finer(x * 64.0, y * 64.0, 64, 2, more, 709);
             contrast(0.7 * pools + 0.3 * grains, 1.9)
         }),
-        grain::CONCRETE => field(side, |x, y| {
+        grain::CONCRETE => field_periods(side, periods, |x, y| {
             let surface = fbm_finer(x * 16.0, y * 16.0, 16, 4, more, 801);
             let pits = fbm_finer(x * 32.0, y * 32.0, 32, 2, more, 809);
             let pitted = if pits < 0.3 { pits / 0.3 * 0.4 } else { 1.0 };
             contrast(surface, 1.4) * pitted
         }),
-        grain::HALFTONE => field(side, |x, y| {
+        grain::HALFTONE => field_periods(side, periods, |x, y| {
             // a dot grid, 16 across
             let (fx, fy) = ((x * 16.0).fract() - 0.5, (y * 16.0).fract() - 0.5);
             smooth(((0.36 - (fx * fx + fy * fy).sqrt()) * 30.0).clamp(0.0, 1.0))
         }),
-        grain::HATCHING => field(side, |x, y| {
+        grain::HATCHING => field_periods(side, periods, |x, y| {
             // two sets of diagonal lines, slightly wavering
             let w = (fbm(x * 8.0, y * 8.0, 8, 2, 901) - 0.5) * 0.04;
             let one = 0.5 + 0.5 * ((x + y + w) * std::f32::consts::TAU * 16.0).cos();
             let two = 0.5 + 0.5 * ((x - y + w) * std::f32::consts::TAU * 16.0).cos();
             edge((one.max(two) - 0.7) * 6.0, zoom)
         }),
-        grain::CRUMPLED => field(side, |x, y| {
+        grain::CRUMPLED => field_periods(side, periods, |x, y| {
             // ridges where folds were
             let ridged = 1.0 - (fbm_finer(x * 6.0, y * 6.0, 6, 4, more, 1103) * 2.0 - 1.0).abs();
             contrast(ridged.powi(2), 1.5)
         }),
-        grain::STIPPLE => field(side, |x, y| {
+        grain::STIPPLE => field_periods(side, periods, |x, y| {
             // a dot in each of 32 cells across, placed and sized at random
             let (cx, cy) = ((x * 32.0).floor() as i32, (y * 32.0).floor() as i32);
             let (ox, oy) = (0.25 + 0.5 * hash(cx, cy, 1201), 0.25 + 0.5 * hash(cx, cy, 1213));
@@ -2145,24 +2267,24 @@ fn draw_grain(index: u32, side: usize) -> Option<Vec<u8>> {
             let (fx, fy) = ((x * 32.0).fract() - ox, (y * 32.0).fract() - oy);
             smooth(((r - (fx * fx + fy * fy).sqrt()) * 20.0).clamp(0.0, 1.0))
         }),
-        grain::WOOD => field(side, |x, y| {
+        grain::WOOD => field_periods(side, periods, |x, y| {
             // growth rings running across, bent round knots, fine fibres along them
             let bend = fbm(x * 2.0, y * 2.0, 2, 3, 1301);
             let rings = 0.5 + 0.5 * ((y * 10.0 + bend * 2.0) * TAU).sin();
             let fibres = fbm_xy_finer(x * 4.0, y * 64.0, (4, 64), 2, more, 1307);
             contrast(0.6 * rings.powf(0.7) + 0.4 * fibres, 1.3)
         }),
-        grain::BRICK => field(side, |x, y| {
+        grain::BRICK => field_periods(side, periods, |x, y| {
             // eight courses of four bricks, every other one shifted by half; worn faces, deep joints
             let row = (y * 8.0).floor() as i32;
             let shift = 0.5 * row.rem_euclid(2) as f32;
             let (fx, fy) = ((x * 4.0 + shift).fract(), (y * 8.0).fract());
             let joint = (fx.min(1.0 - fx) / 4.0).min(fy.min(1.0 - fy) / 8.0);
-            let brick = ((x * 4.0 + shift).floor() as i32).rem_euclid(4);
+            let brick = ((x * 4.0 + shift).floor() as i32).rem_euclid(4 * periods as i32);
             let face = 0.62 + 0.18 * hash(brick, row, 1311) + 0.25 * fbm_finer(x * 16.0, y * 16.0, 16, 3, more, 1313);
             smooth((joint - 0.006) * 300.0) * face.min(1.0)
         }),
-        grain::SCALES => field(side, |x, y| {
+        grain::SCALES => field_periods(side, periods, |x, y| {
             // rows of round scales, each row lying over the one above, darker at their edges
             let (px, py) = (x * 8.0, y * 16.0);
             let (ci, cj) = (px.floor() as i32, py.floor() as i32);
@@ -2178,31 +2300,31 @@ fn draw_grain(index: u32, side: usize) -> Option<Vec<u8>> {
             }
             best.map_or(0.0, |(_, d)| 0.3 + 0.7 * smooth((1.0 - d) * 3.0))
         }),
-        grain::CELLS => field(side, |x, y| {
+        grain::CELLS => field_periods(side, periods, |x, y| {
             let (f1, f2) = cells(x, y, 12, 1321);
             edge((f2 - f1 - 0.06) * 8.0, zoom) * (0.8 + 0.2 * f1)
         }),
-        grain::MARBLE => field(side, |x, y| {
+        grain::MARBLE => field_periods(side, periods, |x, y| {
             // thin dark veins wandering through a pale stone
             let warp = fbm_finer(x * 4.0, y * 4.0, 4, 5, more, 1331);
             let veins = ((x + y + warp * 1.6) * TAU * 2.0).sin().abs();
             veins.powf(0.25) * (0.85 + 0.15 * fbm_finer(x * 32.0, y * 32.0, 32, 2, more, 1337))
         }),
-        grain::STRIPES => field(side, |x, y| {
+        grain::STRIPES => field_periods(side, periods, |x, y| {
             let wobble = (fbm(x * 4.0, y * 4.0, 4, 2, 1341) - 0.5) * 0.4;
             edge((0.5 + 0.5 * ((x * 12.0 + wobble) * TAU).cos() - 0.5) * 6.0, zoom)
         }),
-        grain::GRUNGE => field(side, |x, y| {
+        grain::GRUNGE => field_periods(side, periods, |x, y| {
             // blotches, flecks knocked out of them
             let blotch = contrast(fbm_finer(x * 6.0, y * 6.0, 6, 5, more, 1351), 2.4);
             let flecks = edge((value_noise(x * 96.0, y * 96.0, 96, 1357) - 0.8) * 10.0, zoom);
             (blotch - flecks * 0.8).max(0.0) * (0.8 + 0.2 * fbm_finer(x * 32.0, y * 32.0, 32, 2, more, 1359))
         }),
-        grain::SAND => field(side, |x, y| {
+        grain::SAND => field_periods(side, periods, |x, y| {
             let fine = value_noise(x * 128.0, y * 128.0, 128, 1361);
             contrast(0.7 * fine + 0.3 * value_noise(x * 64.0, y * 64.0, 64, 1367), 2.6)
         }),
-        grain::HEXAGONS => field(side, |x, y| {
+        grain::HEXAGONS => field_periods(side, periods, |x, y| {
             // a honeycomb's walls: 14 cells across, 16 rows (as near to regular as tiling allows)
             let (cols, rows) = (14.0f32, 16.0f32);
             let (ci, cj) = ((x * cols).floor() as i32, (y * rows).floor() as i32);
@@ -2216,25 +2338,28 @@ fn draw_grain(index: u32, side: usize) -> Option<Vec<u8>> {
             }
             edge((f2 - f1 - 0.006) * 200.0, zoom)
         }),
-        grain::CAUSTICS => field(side, |x, y| {
+        grain::CAUSTICS => field_periods(side, periods, |x, y| {
             // light netted on the bottom of a pool: bright where the cells meet
             let wx = (fbm(x * 3.0, y * 3.0, 3, 3, 1381) - 0.5) * 0.15;
             let wy = (fbm(x * 3.0, y * 3.0, 3, 3, 1387) - 0.5) * 0.15;
             let (f1, f2) = cells(x + wx, y + wy, 8, 1391);
             1.0 - smooth((f2 - f1) * 5.0)
         }),
-        grain::LEATHER => field(side, |x, y| {
+        grain::LEATHER => field_periods(side, periods, |x, y| {
             let (f1, f2) = cells(x, y, 24, 1401);
             let crease = edge((f2 - f1) * 6.0, zoom) * (0.8 + 0.2 * f1);
             let pores = edge((value_noise(x * 128.0, y * 128.0, 128, 1409) - 0.75) * 8.0, zoom);
             contrast(crease * (0.8 + 0.2 * fbm(x * 8.0, y * 8.0, 8, 2, 1405)) - 0.3 * pores, 1.3)
         }),
-        grain::BARK => field(side, |x, y| {
+        grain::BARK => field_periods(side, periods, |x, y| {
             // deep furrows running up and down
             let ridges = 1.0 - (fbm_xy_finer(x * 16.0, y * 2.0, (16, 2), 4, more, 1411) * 2.0 - 1.0).abs();
             contrast(ridges.powf(1.5) * (0.8 + 0.2 * fbm_finer(x * 32.0, y * 32.0, 32, 2, more, 1413)), 1.6)
         }),
         grain::SCRATCHES => {
+            if periods > 1 {
+                return None;
+            }
             // fine lines every way across a worn surface
             let lines: Vec<(f32, f32, f32, f32, f32)> = (0..60)
                 .map(|k| {
@@ -2252,12 +2377,12 @@ fn draw_grain(index: u32, side: usize) -> Option<Vec<u8>> {
                 (1.0 - 0.9 * marks) * (0.9 + 0.1 * fbm(x * 16.0, y * 16.0, 16, 2, 1427))
             })
         }
-        grain::CHECKER => field(side, |x, y| {
+        grain::CHECKER => field_periods(side, periods, |x, y| {
             // shifted by half a square, so its edges fall inside one, not between two
             let (i, j) = ((x * 16.0 + 0.5).floor() as i32, (y * 16.0 + 0.5).floor() as i32);
             f32::from(u8::from((i + j).rem_euclid(2) == 0))
         }),
-        grain::SPECKLE => field(side, |x, y| {
+        grain::SPECKLE => field_periods(side, periods, |x, y| {
             // a sparse spray of tiny dots
             let (ci, cj) = ((x * 32.0).floor() as i32, (y * 32.0).floor() as i32);
             if hash(ci, cj, 1431) > 0.5 {
@@ -2267,34 +2392,74 @@ fn draw_grain(index: u32, side: usize) -> Option<Vec<u8>> {
             let (fx, fy) = ((x * 32.0).fract() - ox, (y * 32.0).fract() - oy);
             smooth((0.1 + 0.2 * hash(ci, cj, 1439) - (fx * fx + fy * fy).sqrt()) * 10.0)
         }),
-        grain::TWILL => field(side, |x, y| {
+        grain::TWILL => field_periods(side, periods, |x, y| {
             // diagonal ribs, each thread showing in short steps
             let rib = 0.5 + 0.5 * ((x + y) * 32.0 * TAU).cos();
             let steps = 0.5 + 0.5 * (x * 64.0 * TAU).cos();
             contrast(0.6 * rib + 0.25 * steps + 0.15 * fbm_finer(x * 32.0, y * 32.0, 32, 2, more, 1441), 1.5)
         }),
-        grain::RUST => field(side, |x, y| {
+        grain::RUST => field_periods(side, periods, |x, y| {
             // patches eaten away, pitted inside
             let n = fbm_finer(x * 8.0, y * 8.0, 8, 5, more, 1451);
             let patches = smooth((n - 0.45) * 6.0);
             let pits = edge((value_noise(x * 64.0, y * 64.0, 64, 1459) - 0.7) * 6.0, zoom);
             contrast(0.35 + 0.65 * patches * (1.0 - 0.6 * pits), 1.3)
         }),
-        grain::RECYCLED => recycled(side),
-        grain::WORN => worn(side),
-        grain::ROUGH_CANVAS => rough_canvas(side),
-        grain::DRY_PATCHES => dry_patches(side),
-        grain::GRAPH_PAPER => graph_paper(side),
-        grain::DOT_GRID => dot_grid(side),
-        grain::DOTTED_STAR => dotted_star(side),
-        grain::DIAGONAL_STRIPES => diagonal_stripes(side),
-        grain::FINE_GRID => fine_grid(side),
-        grain::SOFT_DOTS => soft_dots(side),
-        grain::LABYRINTH => labyrinth(side),
-        grain::CUBES => cubes(side),
-        grain::SPOTS => spots(side),
-        grain::DISC => disc(side),
-        grain::SCROLLS => scrolls(side),
+        grain::RECYCLED => recycled(side, periods),
+        grain::WORN => worn(side, periods),
+        grain::ROUGH_CANVAS => rough_canvas(side, periods),
+        grain::DRY_PATCHES => dry_patches(side, periods),
+        grain::GRAPH_PAPER => {
+            if periods > 1 {
+                return None;
+            }
+            graph_paper(side)
+        }
+        grain::DOT_GRID => {
+            if periods > 1 {
+                return None;
+            }
+            dot_grid(side)
+        }
+        grain::DOTTED_STAR => {
+            if periods > 1 {
+                return None;
+            }
+            dotted_star(side)
+        }
+        grain::DIAGONAL_STRIPES => diagonal_stripes(side, periods),
+        grain::FINE_GRID => fine_grid(side, periods),
+        grain::SOFT_DOTS => {
+            if periods > 1 {
+                return None;
+            }
+            soft_dots(side)
+        }
+        grain::LABYRINTH => {
+            if periods > 1 {
+                return None;
+            }
+            labyrinth(side)
+        }
+        grain::CUBES => {
+            if periods > 1 {
+                return None;
+            }
+            cubes(side)
+        }
+        grain::SPOTS => spots(side, periods),
+        grain::DISC => {
+            if periods > 1 {
+                return None;
+            }
+            disc(side)
+        }
+        grain::SCROLLS => {
+            if periods > 1 {
+                return None;
+            }
+            scrolls(side)
+        }
         _ => return None,
     })
 }
@@ -2394,15 +2559,17 @@ fn cubes(side: usize) -> Vec<u8> {
 
 /// Spots: rounded white patches packed close, about forty to the tile each way, parted by black
 /// gaps of uneven width, a little over half of it white (a hide's spots).
-fn spots(side: usize) -> Vec<u8> {
+fn spots(side: usize, periods: u32) -> Vec<u8> {
     let n = side;
+    let across = periods.max(1) as f32;
     let raw: Vec<f32> = (0..n * n)
         .map(|k| {
             let (x, y) = (((k % n) as f32 + 0.5) / n as f32, ((k / n) as f32 + 0.5) / n as f32);
+            let (x, y) = (x * across, y * across);
             // the gaps wander: where each texel is read from is moved a little by soft noise
             let wx = x + 0.004 * (fbm(x * 16.0, y * 16.0, 16, 2, 4703) - 0.5);
             let wy = y + 0.004 * (fbm(x * 16.0, y * 16.0, 16, 2, 4709) - 0.5);
-            let (f1, f2) = cells(wx.rem_euclid(1.0), wy.rem_euclid(1.0), 40, 4701);
+            let (f1, f2) = cells(wx.rem_euclid(across), wy.rem_euclid(across), 40, 4701);
             // how far inside its patch, against the patch next to it, rounded off at its corners
             (f2 - f1) - 0.25 * f1
         })
@@ -2421,11 +2588,11 @@ fn disc(side: usize) -> Vec<u8> {
 /// Diagonal stripes, white on black, rising to the right: five of differing widths in each quarter
 /// of the tile across the diagonal (each at a share of that quarter, from its start, and its width
 /// there), about a seventh of it white.
-fn diagonal_stripes(side: usize) -> Vec<u8> {
+fn diagonal_stripes(side: usize, periods: u32) -> Vec<u8> {
     const STRIPES: [(f32, f32); 5] = [(28.0, 5.0), (48.0, 10.0), (108.0, 10.0), (134.0, 11.0), (210.0, 3.0)];
     // how many of those 256ths a texel spans across the diagonal and down
     let texel = 4.0 / zoom_of(side);
-    field(side, |x, y| {
+    field_periods(side, periods, |x, y| {
         // where along a quarter's repeat this texel's diagonal falls, in the stock picture's 256ths
         let along = ((x + y) * 1024.0).rem_euclid(256.0);
         let ink = STRIPES.iter().map(|&(at, width)| {
@@ -2440,8 +2607,8 @@ fn diagonal_stripes(side: usize) -> Vec<u8> {
 
 /// A fine grid of white lines on black, twelve to the tile each way, each a 512th of it wide (so
 /// half a texel: grey where it falls), half a square in from the tile's edges.
-fn fine_grid(side: usize) -> Vec<u8> {
-    field(side, |x, y| {
+fn fine_grid(side: usize, periods: u32) -> Vec<u8> {
+    field_periods(side, periods, |x, y| {
         let line = |v: f32| {
             let d = wrapped(v * 12.0, 0.5 + 12.0 / 1024.0) / 12.0;
             mark(d, 1.0 / 1024.0, side)
@@ -2592,11 +2759,13 @@ const DRY_PATCHES_SPREAD: [(f32, f32); 7] =
 
 /// Ink dried in patches: rounded islands of every size with holes in them, its values ranked onto
 /// [`DRY_PATCHES_SPREAD`].
-fn dry_patches(side: usize) -> Vec<u8> {
-    let (n, more) = (side, octaves_more(side));
+fn dry_patches(side: usize, periods: u32) -> Vec<u8> {
+    let (n, more) = (side, octaves_more_periods(side, periods));
+    let across = periods.max(1) as f32;
     let raw: Vec<f32> = (0..n * n)
         .map(|k| {
             let (x, y) = (((k % n) as f32 + 0.5) / n as f32, ((k / n) as f32 + 0.5) / n as f32);
+            let (x, y) = (x * across, y * across);
             let (near, _) = cells(x, y, 24, 4211);
             fbm_finer(x * 32.0, y * 32.0, 32, 3, more, 4217) - 0.35 * near
                 + 0.1 * value_noise(x * 128.0, y * 128.0, 128, 4219)
@@ -2623,11 +2792,13 @@ const ROUGH_CANVAS_SPREAD: [(f32, f32); 10] = [
 /// A painted canvas: the weave's crossings raised in rows, some threads thicker than others,
 /// under a coat dragged on across it that lies dark in patches and catches the light in others,
 /// its values ranked onto [`ROUGH_CANVAS_SPREAD`].
-fn rough_canvas(side: usize) -> Vec<u8> {
-    let (n, more) = (side, octaves_more(side));
+fn rough_canvas(side: usize, periods: u32) -> Vec<u8> {
+    let (n, more) = (side, octaves_more_periods(side, periods));
+    let across = periods.max(1) as f32;
     let raw: Vec<f32> = (0..n * n)
         .map(|k| {
             let (x, y) = (((k % n) as f32 + 0.5) / n as f32, ((k / n) as f32 + 0.5) / n as f32);
+            let (x, y) = (x * across, y * across);
             let crossings = ((0.5 - 0.5 * (x * TAU * 64.0).cos()) * (0.5 - 0.5 * (y * TAU * 64.0).cos())).sqrt();
             let threads = 0.5 * value_noise_xy(x * 2.0, y * 64.0, (2, 64), 4101)
                 + 0.5 * value_noise_xy(x * 64.0, y * 2.0, (64, 2), 4103);
@@ -2811,11 +2982,13 @@ const WORN_SPREAD: [(f32, f32); 8] =
     [(0.15, 0.0), (0.33, 0.02), (0.48, 0.12), (0.96, 0.3), (1.0, 0.41), (1.0, 0.85), (1.0, 0.99), (1.0, 1.0)];
 
 /// Worn paper: mottled and scuffed, its values ranked onto [`WORN_SPREAD`].
-fn worn(side: usize) -> Vec<u8> {
-    let (n, more) = (side, octaves_more(side));
+fn worn(side: usize, periods: u32) -> Vec<u8> {
+    let (n, more) = (side, octaves_more_periods(side, periods));
+    let across = periods.max(1) as f32;
     let raw: Vec<f32> = (0..n * n)
         .map(|k| {
             let (u, v) = (((k % n) as f32 + 0.5) / n as f32, ((k / n) as f32 + 0.5) / n as f32);
+            let (u, v) = (u * across, v * across);
             let mottle = fbm_finer(u * 16.0, v * 16.0, 16, 4, more, 3101);
             let scuffs = value_noise(u * 128.0, v * 32.0, 128, 3109);
             0.6 * mottle + 0.25 * scuffs + 0.15 * value_noise(u * 256.0, v * 256.0, 256, 3119)
@@ -2952,19 +3125,21 @@ const RECYCLED_SPREAD: [(f32, f32); 11] = [
 
 /// Recycled paper: a light, mottled sheet flecked with small dark rough-edged bits, its values
 /// ranked onto [`RECYCLED_SPREAD`].
-fn recycled(side: usize) -> Vec<u8> {
+fn recycled(side: usize, periods: u32) -> Vec<u8> {
     const CELLS: i32 = 32;
-    let (n, zoom, more) = (side, zoom_of(side), octaves_more(side));
+    let (n, zoom, more) = (side, zoom_of(side), octaves_more_periods(side, periods));
+    let across = periods.max(1);
     // the distance from texel (x, y) to the nearest fleck, in texels at [`TEXTURE_SIZE`]: a short
     // segment, at most one to a cell, wrapping so the image tiles
     let cell = TEXTURE_SIZE as f32 / CELLS as f32;
+    let cells_across = CELLS * across as i32;
     let fibre = |x: f32, y: f32| -> f32 {
         let (ci, cj) = ((x / cell).floor() as i32, (y / cell).floor() as i32);
         let mut nearest = f32::MAX;
         for dj in -1..=1 {
             for di in -1..=1 {
                 let (i, j) = (ci + di, cj + dj);
-                let (wi, wj) = (i.rem_euclid(CELLS), j.rem_euclid(CELLS));
+                let (wi, wj) = (i.rem_euclid(cells_across), j.rem_euclid(cells_across));
                 if hash(wi, wj, 2011) > 0.62 {
                     continue;
                 }
@@ -2983,6 +3158,7 @@ fn recycled(side: usize) -> Vec<u8> {
     let raw: Vec<f32> = (0..n * n)
         .map(|k| {
             let (u, v) = (((k % n) as f32 + 0.5) / n as f32, ((k / n) as f32 + 0.5) / n as f32);
+            let (u, v) = (u * across as f32, v * across as f32);
             let (x, y) = (u * TEXTURE_SIZE as f32, v * TEXTURE_SIZE as f32);
             let sheet = 0.6 * fbm_finer(u * 16.0, v * 16.0, 16, 4, more, 2003)
                 + 0.4 * value_noise(u * 128.0, v * 128.0, 128, 2053);
@@ -3025,6 +3201,56 @@ fn values_field(n: usize, f: impl Fn(f32, f32) -> f32 + Sync) -> Vec<f32> {
                     let (i, j) = (k % n, band * rows + k / n);
                     *value = f((i as f32 + 0.5) / n as f32, (j as f32 + 0.5) / n as f32);
                 }
+            });
+        }
+    });
+    out
+}
+
+/// [`field`] of a pattern repeating `periods` times across the tile: `f` read at `periods` times as
+/// many places across it, its lattices wrapping at the tile's edge still (see [`PERIODS`]).
+fn field_periods(n: usize, periods: u32, f: impl Fn(f32, f32) -> f32 + Sync) -> Vec<u8> {
+    if periods <= 1 {
+        return field(n, f);
+    }
+    let across = periods as f32;
+    let mut out = vec![0u8; n * n];
+    let rows = n.div_ceil(crate::par::cores());
+    std::thread::scope(|s| {
+        for (band, pixels) in out.chunks_mut(rows * n).enumerate() {
+            let f = &f;
+            crate::par::beside(s, move || {
+                let before = PERIODS.with(|periods| periods.replace(across as u32));
+                for (k, px) in pixels.iter_mut().enumerate() {
+                    let (i, j) = (k % n, band * rows + k / n);
+                    let v = f((i as f32 + 0.5) / n as f32 * across, (j as f32 + 0.5) / n as f32 * across);
+                    *px = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+                PERIODS.with(|periods| periods.set(before));
+            });
+        }
+    });
+    out
+}
+
+/// [`values_field`] of a pattern repeating `periods` times across the tile (see [`field_periods`]).
+fn values_field_periods(n: usize, periods: u32, f: impl Fn(f32, f32) -> f32 + Sync) -> Vec<f32> {
+    if periods <= 1 {
+        return values_field(n, f);
+    }
+    let across = periods as f32;
+    let mut out = vec![0.0f32; n * n];
+    let rows = n.div_ceil(crate::par::cores());
+    std::thread::scope(|s| {
+        for (band, values) in out.chunks_mut(rows * n).enumerate() {
+            let f = &f;
+            crate::par::beside(s, move || {
+                let before = PERIODS.with(|periods| periods.replace(across as u32));
+                for (k, value) in values.iter_mut().enumerate() {
+                    let (i, j) = (k % n, band * rows + k / n);
+                    *value = f((i as f32 + 0.5) / n as f32 * across, (j as f32 + 0.5) / n as f32 * across);
+                }
+                PERIODS.with(|periods| periods.set(before));
             });
         }
     });
@@ -3086,11 +3312,13 @@ fn value_noise(x: f32, y: f32, period: i32, seed: u32) -> f32 {
     value_noise_xy(x, y, (period, period), seed)
 }
 
-/// Value noise on a lattice that repeats every `period.0` cells across and `period.1` down.
+/// Value noise on a lattice that repeats every `period.0` cells across and `period.1` down, and
+/// every `periods` of the tile while a pattern is drawn with more than one (see [`PERIODS`]).
 fn value_noise_xy(x: f32, y: f32, period: (i32, i32), seed: u32) -> f32 {
     let (xi, yi) = (x.floor() as i32, y.floor() as i32);
     let (fx, fy) = (smooth(x - xi as f32), smooth(y - yi as f32));
-    let (px, py) = (period.0.max(1), period.1.max(1));
+    let periods = periods_now() as i32;
+    let (px, py) = ((period.0.max(1) * periods), (period.1.max(1) * periods));
     let at = |i: i32, j: i32| hash(i.rem_euclid(px), j.rem_euclid(py), seed);
     let top = at(xi, yi) + (at(xi + 1, yi) - at(xi, yi)) * fx;
     let bottom = at(xi, yi + 1) + (at(xi + 1, yi + 1) - at(xi, yi + 1)) * fx;
@@ -3184,14 +3412,16 @@ fn polygon(corners: &[(f32, f32)], x: f32, y: f32) -> (f32, bool) {
 }
 
 /// The distances to the nearest and second nearest of points scattered one to a cell, `n` cells
-/// across, the cells wrapping round so the image tiles (in cell widths).
+/// across, the cells wrapping round so the image tiles (in cell widths), every `periods` of the
+/// tile while a pattern is drawn with more than one (see [`PERIODS`]).
 fn cells(x: f32, y: f32, n: i32, seed: u32) -> (f32, f32) {
     let (px, py) = (x * n as f32, y * n as f32);
     let (ci, cj) = (px.floor() as i32, py.floor() as i32);
+    let wrap = n.saturating_mul(periods_now() as i32).max(1);
     let (mut f1, mut f2) = (f32::MAX, f32::MAX);
     for j in cj - 1..=cj + 1 {
         for i in ci - 1..=ci + 1 {
-            let (wi, wj) = (i.rem_euclid(n), j.rem_euclid(n));
+            let (wi, wj) = (i.rem_euclid(wrap), j.rem_euclid(wrap));
             let (ox, oy) = (hash(wi, wj, seed), hash(wi, wj, seed.wrapping_add(1)));
             let d = ((i as f32 + ox - px).powi(2) + (j as f32 + oy - py).powi(2)).sqrt();
             (f1, f2) = if d < f1 { (d, f1) } else { (f1, f2.min(d)) };
@@ -4498,5 +4728,128 @@ mod tests {
         time("packed (LZ4)", &|| drop(crate::applz4::encode(&shape)));
         let packed = crate::applz4::encode(&shape);
         time("unpacked", &|| drop(crate::applz4::decode(&packed, side * side)));
+    }
+
+    /// A picture's bytes as one number (FNV-1a), for pinning the pixels a drawing must keep.
+    fn checksum(pixels: &[u8]) -> u64 {
+        pixels.iter().fold(0x6c62_272e_07bb_0142u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+    }
+
+    /// One period draws exactly what the grain drew before it could be drawn with more: the same
+    /// bytes, pinned by the checksums taken from the drawing before this was added.
+    #[test]
+    fn one_period_draws_what_every_grain_drew() {
+        for (index, side, before) in [
+            (grain::PAPER, 256, 0xa79f_5d65_237d_ba3f),
+            (grain::PAPER, 1024, 0x1e0f_5d0b_415f_7eb9),
+            (grain::COARSE, 256, 0xa76d_8050_5b3d_028d),
+            (grain::COARSE, 1024, 0x2225_9c7f_f3b8_0a49),
+            (grain::WEAVE, 256, 0x1254_45d3_3c9c_3b9c),
+            (grain::WEAVE, 1024, 0x9741_741c_cc08_93cd),
+            (grain::CELLS, 256, 0x4121_2cf3_cb80_b79e),
+            (grain::CELLS, 1024, 0xa960_e76b_dd35_6496),
+            (grain::SAND, 256, 0xcfd8_4a02_48aa_0226),
+            (grain::SAND, 1024, 0xe5bb_c73f_32c8_15a5),
+            (grain::RECYCLED, 256, 0xf1d1_e527_a03f_20db),
+            (grain::RECYCLED, 1024, 0x06bf_b4fc_a7ec_69b0),
+            (grain::WORN, 256, 0xa124_b7b7_59b7_a241),
+            (grain::WORN, 1024, 0x7857_24a6_e4af_ab62),
+            (grain::ROUGH_CANVAS, 256, 0xeef6_7049_4792_bdd4),
+            (grain::ROUGH_CANVAS, 1024, 0xf0ba_9dc1_375a_1fc9),
+            (grain::DRY_PATCHES, 256, 0x8e19_837f_2abb_6c9f),
+            (grain::DRY_PATCHES, 1024, 0x0594_ab7d_17c7_8aad),
+            (grain::SPOTS, 256, 0x6aaa_e87d_1904_a1be),
+            (grain::SPOTS, 1024, 0x3a96_3533_2052_6fdb),
+        ] {
+            let pixels = grain_at_periods(index, side, 1).expect("a grain with one period");
+            assert_eq!(pixels, grain_at(index, side).expect("a grain"));
+            assert_eq!(checksum(&pixels), before, "grain {index} at {side}");
+        }
+        let tones = [0, 32, 64, 96, 128, 160, 192, 224, 255];
+        for (side, before) in [(256, 0x6c4f_f8c7_2084_4644), (1024, 0x00dc_4ff4_4f5d_7888)] {
+            let pixels = octave_grain_at_periods(&[0.5; OCTAVES], &tones, side, 1);
+            assert_eq!(pixels, octave_grain_at(&[0.5; OCTAVES], &tones, side));
+            assert_eq!(checksum(&pixels), before, "octaves at {side}");
+        }
+    }
+
+    /// How much a picture matches itself shifted `shift` across, its values taken from their mean
+    /// and scaled by their spread: 1 where the shift is a repeat, near 0 where it is not.
+    fn correlation(pixels: &[u8], n: usize, shift: usize) -> f32 {
+        let count = (n * n) as f32;
+        let (mut sum_a, mut sum_b, mut sum_ab, mut sum_aa, mut sum_bb) = (0.0f32, 0.0, 0.0, 0.0, 0.0);
+        for y in 0..n {
+            for x in 0..n {
+                let (a, b) = (f32::from(pixels[y * n + x]), f32::from(pixels[y * n + (x + shift) % n]));
+                sum_a += a;
+                sum_b += b;
+                sum_ab += a * b;
+                sum_aa += a * a;
+                sum_bb += b * b;
+            }
+        }
+        let cov = sum_ab / count - (sum_a / count) * (sum_b / count);
+        let (va, vb) = (sum_aa / count - (sum_a / count).powi(2), sum_bb / count - (sum_b / count).powi(2));
+        cov / (va.sqrt() * vb.sqrt()).max(1e-6)
+    }
+
+    /// A grain drawn with four periods tiles at its edge as any of them does, and where four copies
+    /// of one tile would repeat it matches itself no more than anywhere else.
+    #[test]
+    fn four_periods_tile_and_do_not_repeat_within() {
+        const N: usize = 1024;
+        for index in [grain::WORN, grain::CELLS, grain::PAPER, grain::SAND, grain::LEATHER, grain::RECYCLED] {
+            let pixels = grain_at_periods(index, N, 4).expect("a grain with four periods");
+            let step = |a: usize, b: usize| -> u32 {
+                (0..N).map(|j| u32::from(pixels[j * N + a].abs_diff(pixels[j * N + b]))).sum::<u32>() / N as u32
+            };
+            let inside = (1..N).map(|i| step(i - 1, i)).sum::<u32>() / (N as u32 - 1);
+            let seam = step(N - 1, 0);
+            assert!(seam <= inside * 3 / 2 + 6, "grain {index} seam {seam}, inside {inside}");
+            // the one tile four times across, as drawing it once and repeating it would be
+            let one = grain_at(index, TEXTURE_SIZE).expect("a grain at one period");
+            let tiled: Vec<u8> =
+                (0..N * N).map(|k| one[((k / N) % TEXTURE_SIZE) * TEXTURE_SIZE + (k % N) % TEXTURE_SIZE]).collect();
+            let repeat = correlation(&tiled, N, N / 4);
+            let drawn = correlation(&pixels, N, N / 4);
+            assert!(repeat > 0.99, "grain {index}: the repeated tile matches itself {repeat:.3}");
+            assert!(drawn < 0.5, "grain {index}: four periods match themselves a quarter across {drawn:.3}");
+        }
+    }
+
+    /// Four periods is four times as fine a pattern, not a different one: across its middle rows it
+    /// changes from dark to light about four times as often as the one-period picture does, so a
+    /// period of it has the features the whole of that one has.
+    #[test]
+    fn a_period_is_the_size_the_grains_features_were() {
+        // how many times a row changes from one side of its mean to the other
+        let changes = |pixels: &[u8], n: usize| -> f32 {
+            let mut total = 0u32;
+            let mut rows = 0u32;
+            for y in n / 4..n * 3 / 4 {
+                let row = &pixels[y * n..(y + 1) * n];
+                let mean = row.iter().map(|&v| u32::from(v)).sum::<u32>() / n as u32;
+                let mut last = row[0] > mean as u8;
+                for &v in &row[1..] {
+                    let light = v > mean as u8;
+                    if light != last {
+                        total += 1;
+                        last = light;
+                    }
+                }
+                rows += 1;
+            }
+            total as f32 / rows as f32
+        };
+        for index in [grain::WORN, grain::CELLS, grain::PAPER, grain::COARSE, grain::LEATHER, grain::SAND] {
+            let one = grain_at(index, 1024).expect("a grain at one period");
+            let four = grain_at_periods(index, 1024, 4).expect("a grain with four periods");
+            let (a, b) = (changes(&one, 1024), changes(&four, 1024));
+            let ratio = b / a.max(1.0);
+            assert!(
+                (2.0..=6.0).contains(&ratio),
+                "grain {index}: four periods change {b} times a row against one's {a} ({ratio:.2} times)"
+            );
+        }
     }
 }
