@@ -29,9 +29,11 @@ pub struct Pixels(Arc<PixelCell>);
 
 struct PixelCell {
     drawn: std::sync::OnceLock<Arc<Vec<u8>>>,
-    /// Draws them at a side (`TEXTURE_SIZE`, or up to `most`); shared with a twin (see
-    /// [`Pixels::twin`]).
+    /// Draws them at a side (`base`, or up to `most`); shared with a twin (see [`Pixels::twin`]).
     draw: Option<Arc<DrawAt>>,
+    /// The side they are held at (a power of two from `TEXTURE_SIZE` up): `TEXTURE_SIZE` unless a
+    /// caller asks for the picture drawn bigger from the first read (see [`Pixels::later_at_base`]).
+    base: usize,
     most: usize,
 }
 
@@ -43,7 +45,7 @@ impl Pixels {
     pub fn drawn(pixels: Arc<Vec<u8>>) -> Pixels {
         let drawn = std::sync::OnceLock::new();
         let _ = drawn.set(pixels);
-        Pixels(Arc::new(PixelCell { drawn, draw: None, most: TEXTURE_SIZE }))
+        Pixels(Arc::new(PixelCell { drawn, draw: None, base: TEXTURE_SIZE, most: TEXTURE_SIZE }))
     }
 
     /// Pixels `draw` draws the first time they are read (`TEXTURE_SIZE` square; blank if it can't).
@@ -54,8 +56,21 @@ impl Pixels {
     /// Pixels `draw` draws at a side it is given: `TEXTURE_SIZE` the first time they are read, and
     /// up to `most` (a power of two) for [`Pixels::sharper`].
     pub fn later_at(most: usize, draw: impl Fn(usize) -> Option<Vec<u8>> + Send + Sync + 'static) -> Pixels {
-        let most = if most.is_power_of_two() { most.max(TEXTURE_SIZE) } else { TEXTURE_SIZE };
-        Pixels(Arc::new(PixelCell { drawn: std::sync::OnceLock::new(), draw: Some(Arc::new(draw)), most }))
+        Pixels::later_at_base(TEXTURE_SIZE, most, draw)
+    }
+
+    /// Pixels `draw` draws at a side it is given: `base` the first time they are read (a power of
+    /// two from `TEXTURE_SIZE` up, `TEXTURE_SIZE` if not), and up to `most` for
+    /// [`Pixels::sharper`]. Asking for a bigger base than `most` draws it bigger from the first read
+    /// (the same pattern, sharper), rather than making `sharper` need it.
+    pub fn later_at_base(
+        base: usize,
+        most: usize,
+        draw: impl Fn(usize) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> Pixels {
+        let base = if base.is_power_of_two() { base.max(TEXTURE_SIZE) } else { TEXTURE_SIZE };
+        let most = if most.is_power_of_two() { most.max(base) } else { base };
+        Pixels(Arc::new(PixelCell { drawn: std::sync::OnceLock::new(), draw: Some(Arc::new(draw)), base, most }))
     }
 
     /// The same picture held apart, not drawn yet, if it is one drawn when first read (a
@@ -64,21 +79,26 @@ impl Pixels {
     /// drawn for them (64 KB each) go with them rather than staying with every brush for the run.
     pub fn twin(&self) -> Option<Pixels> {
         let draw = self.0.draw.as_ref()?;
-        let most = self.0.most;
-        Some(Pixels(Arc::new(PixelCell { drawn: std::sync::OnceLock::new(), draw: Some(Arc::clone(draw)), most })))
+        let (base, most) = (self.0.base, self.0.most);
+        Some(Pixels(Arc::new(PixelCell {
+            drawn: std::sync::OnceLock::new(),
+            draw: Some(Arc::clone(draw)),
+            base,
+            most,
+        })))
     }
 
     /// The most pixels a side they can be drawn at: `TEXTURE_SIZE` for any but a stand-in drawn
-    /// sharper bigger.
+    /// sharper bigger (at least the side they are held at).
     pub fn most_side(&self) -> usize {
-        self.0.most
+        self.0.most.max(self.0.base)
     }
 
-    /// The same picture drawn `side` pixels across (a power of two over `TEXTURE_SIZE`, up to
-    /// [`Pixels::most_side`]), sharper, for a stamp or tile bigger than `TEXTURE_SIZE`: drawn
+    /// The same picture drawn `side` pixels across (a power of two over the side it is held at, up
+    /// to [`Pixels::most_side`]), sharper, for a stamp or tile bigger than `TEXTURE_SIZE`: drawn
     /// again each time (slow at the biggest sides; whoever wants it keeps it); none past the most.
     pub fn sharper(&self, side: usize) -> Option<Vec<u8>> {
-        if side <= TEXTURE_SIZE || side > self.0.most || !side.is_power_of_two() {
+        if side <= self.0.base || side > self.0.most || !side.is_power_of_two() {
             return None;
         }
         self.0.draw.as_ref().and_then(|draw| draw(side)).filter(|p| p.len() == side * side)
@@ -106,8 +126,9 @@ impl Pixels {
 
     fn now(&self) -> &Arc<Vec<u8>> {
         self.0.drawn.get_or_init(|| {
-            let side = TEXTURE_SIZE * TEXTURE_SIZE;
-            let drawn = self.0.draw.as_ref().and_then(|draw| draw(TEXTURE_SIZE)).filter(|p| p.len() == side);
+            let base = self.0.base;
+            let side = base * base;
+            let drawn = self.0.draw.as_ref().and_then(|draw| draw(base)).filter(|p| p.len() == side);
             Arc::new(drawn.unwrap_or_else(|| vec![0; side]))
         })
     }
