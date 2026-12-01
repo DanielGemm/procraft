@@ -9,16 +9,23 @@ use crate::brush::Source;
 use crate::brushfile::{Pick, StandIn};
 use crate::textures::{self, TEXTURE_SIZE, grain, shape};
 
-/// The shape a stand-in for a stock one draws (see [`drawn_shape`]), its image drawn the first time
-/// it is wanted.
+/// The shape a stand-in for a stock one draws at [`TEXTURE_SIZE`] (see [`drawn_shape_at`]): what a
+/// brush holds.
 pub fn drawn_shape(s: &StandIn) -> (Option<u32>, Option<Source>, Option<f32>) {
+    drawn_shape_at(s, TEXTURE_SIZE)
+}
+
+/// The shape a stand-in for a stock one draws, its image drawn the first time it is wanted at
+/// `base` pixels across (the same picture, sharper, at any power of two greater than
+/// [`TEXTURE_SIZE`]).
+pub fn drawn_shape_at(s: &StandIn, base: usize) -> (Option<u32>, Option<Source>, Option<f32>) {
     let (key, inverted) = (s.key, s.inverted);
     let i = match s.pick {
         // a hard tip: a disc of ours as its picture, its edge read through its levels as a stock
         // tip's is (a big picture too, as big as the stock tip, for a big stamp)
         Pick::Round(hardness) if hardness >= HARD_ROUND && crisp(key, inverted) => {
             let most = textures::stock_shape_side(key).map_or(HARD_ROUND_SIDE, |side| sharpest(Some(side)));
-            let disc = drawn(SHAPE, s, most, |side| Some(textures::hard_round_at(side)));
+            let disc = drawn(SHAPE, s, base, most, |side| Some(textures::hard_round_at(side)));
             return (None, Some(disc), Some(hardness));
         }
         // a softer round tip, measured round: its own falloff as a picture, read through its levels
@@ -27,7 +34,7 @@ pub fn drawn_shape(s: &StandIn) -> (Option<u32>, Option<Source>, Option<f32>) {
             let tones =
                 textures::stock_shape_tones_of(key, inverted).filter(|_| textures::stock_shape_is_round(key, inverted));
             let Some(tones) = tones else { return (None, None, Some(hardness)) };
-            let round = drawn(SHAPE, s, TEXTURE_SIZE, move |side| {
+            let round = drawn(SHAPE, s, base, TEXTURE_SIZE, move |side| {
                 Some(emptied_border(textures::round_from_tones(&tones, side), side))
             });
             return (None, Some(round), Some(hardness));
@@ -35,17 +42,13 @@ pub fn drawn_shape(s: &StandIn) -> (Option<u32>, Option<Source>, Option<f32>) {
         // the small point: our soft dot, as big and as soft as the stock one measures (soft all
         // through, so no big picture)
         Pick::Point => {
-            let dot = drawn(SHAPE, s, TEXTURE_SIZE, |side| Some(emptied_border(textures::point_at(side), side)));
+            let dot = drawn(SHAPE, s, base, TEXTURE_SIZE, |side| Some(emptied_border(textures::point_at(side), side)));
             return (None, Some(dot), None);
         }
         // a plain image: the stamp's whole square (nothing, inverted)
         Pick::Blank => {
             let fill = if inverted { 0 } else { 255 };
-            return (
-                None,
-                Some(drawn(SHAPE, s, TEXTURE_SIZE, move |_| Some(vec![fill; TEXTURE_SIZE * TEXTURE_SIZE]))),
-                None,
-            );
+            return (None, Some(drawn(SHAPE, s, base, TEXTURE_SIZE, move |side| Some(vec![fill; side * side]))), None);
         }
         // a tip printed in dots: ours dotted on the same lattice, each dot as big as the stock
         // tip's ink there
@@ -57,7 +60,7 @@ pub fn drawn_shape(s: &StandIn) -> (Option<u32>, Option<Source>, Option<f32>) {
             );
             let (Some(rows), Some(cols), Some(tones)) = measured else { return (Some(shape::STOCK_DOTS), None, None) };
             let most = sharpest(textures::stock_shape_side(key));
-            let dots = drawn(SHAPE, s, most, move |side| {
+            let dots = drawn(SHAPE, s, base, most, move |side| {
                 let cover = tones.iter().map(|&t| f32::from(t)).sum::<f32>() / (tones.len().max(1) as f32 * 255.0);
                 Some(emptied_border(textures::halftone_shape_at(lattice, &rows, &cols, cover, side), side))
             });
@@ -78,7 +81,7 @@ pub fn drawn_shape(s: &StandIn) -> (Option<u32>, Option<Source>, Option<f32>) {
     let marked = textures::stock_shape_feature_of(key).flatten().is_some();
     let most =
         if textures::shape_sharpens(i) || marked { sharpest(textures::stock_shape_side(key)) } else { TEXTURE_SIZE };
-    let retoned = drawn(SHAPE, s, most, move |side| {
+    let retoned = drawn(SHAPE, s, base, most, move |side| {
         let mut pixels = textures::shape_at(i, side)?;
         // as wide and tall as the real tip, where it lies in its square (the grainy square,
         // standing in for a tip we know nothing else of, takes its outline across and down below)
@@ -162,21 +165,23 @@ fn emptied_border(mut pixels: Vec<u8>, side: usize) -> Vec<u8> {
 const SHAPE: u8 = 0;
 const GRAIN: u8 = 1;
 
-/// A stand-in drawn, as what it is drawn from tells it apart from any other.
-type DrawnKey = (u8, u64, bool, [u32; 4]);
+/// A stand-in drawn, as what it is drawn from tells it apart from any other (and the side it is
+/// held at, so a `TEXTURE_SIZE` picture and a bigger one don't share a cache entry).
+type DrawnKey = (u8, u64, bool, [u32; 4], usize);
 
 /// The stand-ins made already, while a brush holds them: brushes standing in for the same stock
 /// image share its pixels, drawn once, rather than each drawing and holding its own.
 static DRAWN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<DrawnKey, crate::brush::WeakPixels>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Stand-in `s` (a shape or a grain, `kind`), its image what `draw` draws at a side (`TEXTURE_SIZE`
-/// square the first time it is wanted, and `most` a side for its big picture), or
-/// another brush's for the same; known by what it is drawn from, and as standing in for the stock
-/// image `s` is for.
+/// Stand-in `s` (a shape or a grain, `kind`), its image what `draw` draws at a side (`base` square
+/// the first time it is wanted, and `most` a side for its big picture), or another brush's for the
+/// same; known by what it is drawn from and its `base` side, and as standing in for the stock image
+/// `s` is for.
 fn drawn(
     kind: u8,
     s: &StandIn,
+    base: usize,
     most: usize,
     draw: impl Fn(usize) -> Option<Vec<u8>> + Send + Sync + 'static,
 ) -> Source {
@@ -187,9 +192,9 @@ fn drawn(
         Pick::Halftone([(a, b), (c, d)]) => [a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()],
         Pick::Point => [4, 0, 0, 0],
     };
-    let key: DrawnKey = (kind, s.key, s.inverted, pick);
-    // its id: FNV-1a of what it is drawn from
-    let words = [u64::from(kind), s.key, u64::from(s.inverted)].into_iter().chain(pick.map(u64::from));
+    let key: DrawnKey = (kind, s.key, s.inverted, pick, base);
+    // its id: FNV-1a of what it is drawn from, and the side it is held at
+    let words = [u64::from(kind), s.key, u64::from(s.inverted), base as u64].into_iter().chain(pick.map(u64::from));
     let id = words
         .flat_map(u64::to_le_bytes)
         .fold(0x6c62_272e_07bb_0142u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
@@ -200,7 +205,7 @@ fn drawn(
             if map.len() >= 1024 {
                 map.retain(|_, pixels| pixels.upgrade().is_some());
             }
-            let pixels = crate::brush::Pixels::later_at(most, draw);
+            let pixels = crate::brush::Pixels::later_at_base(base, most, draw);
             map.insert(key, pixels.downgrade());
             pixels
         }
@@ -226,11 +231,18 @@ fn sharpest(side: Option<usize>) -> usize {
     }
 }
 
-/// The grain a stand-in for a stock one draws, its image drawn the first time
-/// it is wanted: our pattern with the stock grain's own lights and darks, where they were measured;
-/// one drawn to the stock image's proportions as it is drawn (measured smaller, the stock image's
-/// fine lines and dots go grey, which would take the pattern's contrast).
+/// The grain a stand-in for a stock one draws at [`TEXTURE_SIZE`] (see [`drawn_grain_at`]): what a
+/// brush holds.
 pub fn drawn_grain(s: &StandIn) -> (Option<u32>, Option<Source>) {
+    drawn_grain_at(s, TEXTURE_SIZE)
+}
+
+/// The grain a stand-in for a stock one draws, its image drawn the first time it is wanted at
+/// `base` pixels across (the same picture, sharper): our pattern with the stock grain's own lights
+/// and darks, where they were measured; one drawn to the stock image's proportions as it is drawn
+/// (measured smaller, the stock image's fine lines and dots go grey, which would take the pattern's
+/// contrast).
+pub fn drawn_grain_at(s: &StandIn, base: usize) -> (Option<u32>, Option<Source>) {
     let Pick::Ours(Some(i)) = s.pick else { return (None, None) };
     let (key, inverted) = (s.key, s.inverted);
     let invert = move |mut pixels: Vec<u8>| {
@@ -247,11 +259,11 @@ pub fn drawn_grain(s: &StandIn) -> (Option<u32>, Option<Source>) {
         // (tiled as a share of that image is, its texels that image's pixels at a thousand a side;
         // a big picture too, its texels the image's own pixels, for one that has more)
         let most = sharpest(Some((width * textures::OCTAVE_SHARE).round() as usize));
-        Some(drawn(GRAIN, s, most, move |side| Some(invert(textures::octave_grain_at(&octaves, &tones, side)))))
+        Some(drawn(GRAIN, s, base, most, move |side| Some(invert(textures::octave_grain_at(&octaves, &tones, side)))))
     } else if i < textures::GRAIN_COUNT && (textures::drawn_to_stock_size(i) || tones.is_some()) {
         // a big picture too, the size of the stock image's own, where ours shows more so
         let most = if textures::grain_sharpens(i) { sharpest(textures::stock_grain_side(key)) } else { TEXTURE_SIZE };
-        Some(drawn(GRAIN, s, most, move |side| {
+        Some(drawn(GRAIN, s, base, most, move |side| {
             let pattern = textures::grain_at(i, side)?;
             let pixels = match tones.filter(|_| !textures::drawn_to_stock_size(i)) {
                 Some(tones) => textures::retoned(&pattern, &tones, &textures::TONE_SHARES),
@@ -504,5 +516,104 @@ mod tests {
         // no bigger than ours are drawn, and the most for one not known
         assert_eq!(at(4096), textures::SHARPEST);
         assert_eq!(sharpest(None), textures::SHARPEST);
+    }
+
+    /// COPICESQUE's grain, the one Vellum imports: a stock paper drawn by its measured octaves.
+    const DIRTY_PAPER: &str = "Brush-Preset-Dirty-Paper.jpg";
+
+    /// The hold a brush gets is still `TEXTURE_SIZE` square, for a grain and a shape.
+    #[test]
+    fn the_default_stand_ins_are_still_texture_size() {
+        let grain = grain_stand_in(DIRTY_PAPER, false, None);
+        let (_, Some(source)) = drawn_grain(&grain) else { panic!("a worn grain has a stand-in") };
+        assert_eq!(source.pixels.shared().len(), TEXTURE_SIZE * TEXTURE_SIZE);
+
+        let shape = StandIn { pick: Pick::Round(1.0), key: textures::stock_key("hard-round"), inverted: false };
+        let (_, Some(source), _) = drawn_shape(&shape) else { panic!("a hard round has a stand-in") };
+        assert_eq!(source.pixels.shared().len(), TEXTURE_SIZE * TEXTURE_SIZE);
+    }
+
+    /// Drawing at 1024 gives 1024 square pixels, natively (not 256 pixels resampled).
+    #[test]
+    fn a_stand_in_can_be_drawn_at_1024() {
+        let grain = grain_stand_in(DIRTY_PAPER, false, None);
+        let (_, Some(source)) = drawn_grain_at(&grain, 1024) else { panic!("a worn grain has a stand-in") };
+        assert_eq!(source.pixels.shared().len(), 1024 * 1024);
+
+        let shape = StandIn { pick: Pick::Round(1.0), key: textures::stock_key("hard-round"), inverted: false };
+        let (_, Some(source), _) = drawn_shape_at(&shape, 1024) else { panic!("a hard round has a stand-in") };
+        assert_eq!(source.pixels.shared().len(), 1024 * 1024);
+    }
+
+    /// A 1024 grain still tiles: its left column continues from the right as any column does from
+    /// its neighbour (the same check `textures::grains_tile` makes at [`TEXTURE_SIZE`]).
+    #[test]
+    fn grains_tile_at_1024() {
+        for index in [grain::WORN, grain::SHEET, grain::WEAVE, grain::SPOTS] {
+            let pixels = textures::grain_at(index, 1024).expect("a grain at 1024");
+            let n = 1024;
+            let step = |a: usize, b: usize| -> u32 {
+                (0..n).map(|j| u32::from(pixels[j * n + a].abs_diff(pixels[j * n + b]))).sum::<u32>() / n as u32
+            };
+            let inside = (1..n).map(|i| step(i - 1, i)).sum::<u32>() / (n as u32 - 1);
+            let seam = step(n - 1, 0);
+            assert!(seam <= inside * 3 / 2 + 6, "grain {index} seam {seam}, inside {inside}");
+        }
+    }
+
+    /// The 1024 picture is the same pattern, not a different one: box-downsampled fourfold it
+    /// matches the 256 picture closely (the extra detail averages back out).
+    #[test]
+    fn the_1024_grain_downsampled_matches_the_256() {
+        let small_of = |pixels: &[u8]| -> Vec<u8> {
+            let n = TEXTURE_SIZE;
+            (0..n * n)
+                .map(|k| {
+                    let (x, y) = (k % n * 4, k / n * 4);
+                    let mut sum = 0u32;
+                    for dy in 0..4 {
+                        for dx in 0..4 {
+                            sum += u32::from(pixels[(y + dy) * n * 4 + x + dx]);
+                        }
+                    }
+                    (sum / 16) as u8
+                })
+                .collect()
+        };
+        let mean = |a: &[u8], b: &[u8]| {
+            a.iter().zip(b.iter()).map(|(a, b)| u32::from(a.abs_diff(*b))).sum::<u32>() / a.len() as u32
+        };
+        // the grain Vellum imports stands in for COPICESQUE's paper: its coarse picture is the
+        // same, only sharper
+        let stand_in = grain_stand_in(DIRTY_PAPER, false, None);
+        let (_, Some(small)) = drawn_grain_at(&stand_in, TEXTURE_SIZE) else { panic!("a worn grain") };
+        let (_, Some(big)) = drawn_grain_at(&stand_in, 1024) else { panic!("a worn grain") };
+        let down = small_of(&big.pixels.shared());
+        let difference = mean(&down, &small.pixels.shared());
+        assert!(difference <= 8, "the worn stand-in differs by {difference} on average");
+
+        // the others are the same coarse picture too, even where a pattern's fine marks are
+        // redistributed rather than magnified (SPOTS): averaged in 8x8 blocks they agree
+        let coarse_of = |pixels: &[u8]| -> Vec<u8> {
+            (0..32 * 32)
+                .map(|k| {
+                    let (x, y) = (k % 32 * 8, k / 32 * 8);
+                    let mut sum = 0u32;
+                    for dy in 0..8 {
+                        for dx in 0..8 {
+                            sum += u32::from(pixels[(y + dy) * 256 + x + dx]);
+                        }
+                    }
+                    (sum / 64) as u8
+                })
+                .collect()
+        };
+        for index in [grain::WORN, grain::SHEET, grain::WEAVE, grain::SPOTS] {
+            let small = textures::grain_at(index, TEXTURE_SIZE).expect("a grain at 256");
+            let big = textures::grain_at(index, 1024).expect("a grain at 1024");
+            let down = small_of(&big);
+            let difference = mean(&coarse_of(&down), &coarse_of(&small));
+            assert!(difference <= 8, "grain {index} differs by {difference} on average, coarsely");
+        }
     }
 }
