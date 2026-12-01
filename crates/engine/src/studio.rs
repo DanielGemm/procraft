@@ -42,6 +42,8 @@ const STARTS: &[(&str, f32)] = &[
     ("grain_offset_jitter", 1.0),
     ("grain_filtering", 2.0),
     ("grain_follows_camera", 1.0),
+    // the speed dynamics as they are drawn: the input's pace, not scaled
+    ("speed_scale", 1.0),
     ("wet_pull", 0.75),
     ("tilt_size_compression", 1.0),
     ("hover_pressure", 0.44),
@@ -337,6 +339,10 @@ impl Brush {
             "tilt_angle" => self.tilt.angle = unit * PI / 2.0,
             "tilt_opacity" => self.tilt.opacity = unit,
             "tilt_size" => self.tilt.size = unit,
+            // a multiplier of the pace the speed dynamics read, before their curve
+            "speed_scale" => {
+                self.extra.insert(key.to_owned(), value.clamp(0.25, 4.0));
+            }
             // the least size is kept no larger than the most
             "max_size" => {
                 self.max_size = self.size_from_control(unit).max(0.5);
