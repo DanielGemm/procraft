@@ -461,6 +461,9 @@ struct Extras {
     speed_size: f32,
     speed_opacity: f32,
     speed_spacing: f32,
+    /// Multiplies the pace the speed dynamics read, before their curve: 1 as drawn, 2 as if the
+    /// input moved twice as fast.
+    speed_scale: f32,
     stabilization: f32,
     flip_x: bool,
     flip_y: bool,
@@ -575,6 +578,7 @@ impl Extras {
             speed_size: both("speed_size"),
             speed_opacity: both("speed_opacity"),
             speed_spacing: unit("speed_spacing"),
+            speed_scale: b.setting("speed_scale").clamp(0.25, 4.0),
             stabilization: unit("stabilization"),
             flip_x: unit("flip_x") >= 0.5,
             flip_y: unit("flip_y") >= 0.5,
@@ -2570,7 +2574,7 @@ impl StrokeBuilder {
             (p.pos.distance(from), frames)
         });
         if let Some((moved, frames)) = gone {
-            let moved = moved * self.points_per_pixel / frames;
+            let moved = moved * self.points_per_pixel / frames * self.extras.speed_scale;
             let scale = self.input.speed_distance.clamp(0.25, 1.0);
             let over = (moved - SLOW * scale) / (SPAN * scale);
             let now = if over > 0.0 && !self.steady { over.sqrt().min(1.0) } else { 0.0 };
@@ -4611,6 +4615,47 @@ mod tests {
         // Max at full speed: the brush's least size, as the tip of a taper
         let (fastest, _) = drawn("speed_size", 1.0, 200.0, 1.0, 1.0);
         assert!(fastest < 0.05 * 40.0, "{fastest}");
+    }
+
+    /// The speed dynamics' own sensitivity: a brush may read the input as moving faster (or
+    /// slower) than it does, before the curve, so a stroke drawn as it was at another screen scale
+    /// feels the same.
+    #[test]
+    fn speed_scale_multiplies_the_pace_the_speed_dynamics_read() {
+        // a 240 Hz pen at 50 points a frame, drawn with `scale` and seen at `zoom` points a pixel
+        let stamps = |scale: Option<f32>, zoom: f32| {
+            let mut b = Brush { min_size: 0.0, ..plain() };
+            b.set_setting("speed_size", 1.0);
+            if let Some(scale) = scale {
+                b.set_setting("speed_scale", scale);
+            }
+            // (the same canvas geometry at every zoom: only the pace on screen changes)
+            let step = 12.5;
+            let samples: Vec<Sample> = (0..=60)
+                .map(|i| Sample::at(Vec2::new(20.0 + step * i as f32, 50.0), 1.0, f64::from(i) * 1000.0 / 240.0))
+                .collect();
+            let mut s = StrokeBuilder::new(b, 40.0, Pointer::Stylus).seen_at(zoom);
+            s.add(&samples);
+            s.finish().iter().map(|s| (s.radius, s.alpha)).collect::<Vec<(f32, f32)>>()
+        };
+        // 1 is the brush as it was
+        assert_eq!(stamps(None, 1.0), stamps(Some(1.0), 1.0));
+        // twice the pace is what the same stroke drawn with twice the screen scale read
+        assert_eq!(stamps(Some(2.0), 1.0), stamps(Some(1.0), 2.0));
+        // and a quarter of the pace, a quarter of it
+        assert_eq!(stamps(Some(0.25), 1.0), stamps(Some(1.0), 0.25));
+    }
+
+    #[test]
+    fn speed_scale_is_read_and_set_in_its_range() {
+        let mut b = plain();
+        assert_eq!(b.setting("speed_scale"), 1.0);
+        b.set_setting("speed_scale", 2.5);
+        assert_eq!(b.setting("speed_scale"), 2.5);
+        b.set_setting("speed_scale", 10.0);
+        assert_eq!(b.setting("speed_scale"), 4.0);
+        b.set_setting("speed_scale", 0.0);
+        assert_eq!(b.setting("speed_scale"), 0.25);
     }
 
     #[test]
