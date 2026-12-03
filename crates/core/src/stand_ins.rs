@@ -3,7 +3,31 @@
 //! is here is only the name core's brush reading has always used for it (and the tests that draw
 //! them from core's stock brushes and read their edges back on the GPU).
 
-pub(crate) use procraft_engine::stand_ins::{drawn_grain, drawn_shape};
+#[cfg(test)]
+pub(crate) use procraft_engine::stand_ins::drawn_grain;
+pub(crate) use procraft_engine::stand_ins::drawn_shape;
+
+/// The stock blank grain's name, as brush files give it.
+pub(crate) const BLANK_GRAIN: &str = "Brush-Preset-Blank.png";
+
+/// How many periods a core brush's stand-in grain draws across its native tile.
+pub(crate) const STAND_IN_GRAIN_PERIODS: u32 = 4;
+
+/// The grain a brush file without a readable grain uses: white all over, or black when inverted.
+pub(crate) fn blank_grain(inverted: bool) -> (Option<u32>, Option<procraft_engine::brush::Source>) {
+    use procraft_engine::brush::Source;
+
+    static BLANK: std::sync::LazyLock<[Source; 2]> = std::sync::LazyLock::new(|| {
+        [false, true].map(|inverted| {
+            let fill = if inverted { 0 } else { 255 };
+            Source::new(vec![fill; procraft_engine::textures::TEXTURE_SIZE.pow(2)])
+                .expect("a blank grain is texture size")
+                .standing_in_for(procraft_engine::textures::stock_key(BLANK_GRAIN))
+        })
+    });
+    (None, Some(BLANK[usize::from(inverted)].clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
