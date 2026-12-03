@@ -11,11 +11,11 @@ use procraft_engine::brushlibrary;
 use procraft_engine::curve::Curve;
 use procraft_engine::stand_ins::PreviewLook;
 use procraft_engine::stroke::LEAST_ROUNDNESS;
-use procraft_engine::textures::{self, TEXTURE_SIZE, grain, shape};
+use procraft_engine::textures::{self, TEXTURE_SIZE, shape};
 
 use crate::brush_library::LibrarySet;
 pub use crate::plugin_brushes::BrushFileBytes;
-use crate::stand_ins::{blank_grain, drawn_grain, drawn_shape};
+use crate::stand_ins::{blank_grain, drawn_shape};
 use crate::stock_images;
 use crate::{CanvasSession, MobileError};
 
@@ -2584,7 +2584,7 @@ pub(crate) fn grain_for(t: &Texture, preview: Option<&[u8]>) -> (Option<u32>, Op
             {
                 return (None, Some(source));
             }
-            drawn_grain(&s)
+            stand_in_grain(&s)
         }
         Texture::Drawn(s) => {
             if s.pick != Pick::Blank
@@ -2592,7 +2592,7 @@ pub(crate) fn grain_for(t: &Texture, preview: Option<&[u8]>) -> (Option<u32>, Op
             {
                 (None, Some(source))
             } else {
-                drawn_grain(s)
+                stand_in_grain(s)
             }
         }
     }
@@ -2602,7 +2602,43 @@ pub(crate) fn grain_for(t: &Texture, preview: Option<&[u8]>) -> (Option<u32>, Op
 /// [`procraft_engine::stand_ins::grain_stand_in`]), told what the brush's own preview (`preview`, a
 /// PNG) says of a grain whose name says nothing we know.
 pub(crate) fn grain_stand_in(name: &str, inverted: bool, preview: Option<&[u8]>) -> StandIn {
-    procraft_engine::stand_ins::grain_stand_in(name, inverted, preview.and_then(preview_look))}
+    let look = preview.and_then(preview_look);
+    let stand_in = procraft_engine::stand_ins::grain_stand_in(name, inverted, look);
+    if name.to_ascii_lowercase().contains("blank") || look == Some(PreviewLook::Even) {
+        StandIn { pick: Pick::Blank, ..stand_in }
+    } else {
+        stand_in
+    }
+}
+
+/// Draw a missing stock grain as a larger native tile with finer repeating detail.
+fn stand_in_grain(s: &StandIn) -> (Option<u32>, Option<Source>) {
+    if s.pick == Pick::Blank {
+        return blank_grain(s.inverted);
+    }
+    let (index, source, _) =
+        procraft_engine::stand_ins::drawn_grain_at_periods(s, 1024, crate::stand_ins::STAND_IN_GRAIN_PERIODS);
+    if source.is_some() {
+        return (index, source);
+    }
+    let Some(index) = index else { return (index, None) };
+    let periods = if textures::grain_supports_periods(index) { crate::stand_ins::STAND_IN_GRAIN_PERIODS } else { 1 };
+    let inverted = s.inverted;
+    let pixels = procraft_engine::brush::Pixels::later_at_base(1024, 1024, move |side| {
+        let mut pixels = textures::grain_at_periods(index, side, periods)?;
+        if inverted {
+            pixels.iter_mut().for_each(|v| *v = 255 - *v);
+        }
+        Some(pixels)
+    });
+    let words = [s.key, u64::from(index), u64::from(inverted), 1024, u64::from(periods)];
+    let id = words
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .fold(0x6c62_272e_07bb_0142u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    let source = Source::drawn_later(id, pixels).standing_in_for(s.key);
+    (Some(index), Some(source))
+}
 
 /// The source a file's metalness or roughness is painted through: its image, or our nearest grain
 /// to a stock image it names, or none (the amount all over) for one it can't show or names in
@@ -2782,8 +2818,10 @@ pub(crate) fn sized_gray_png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stand_ins::drawn_grain;
     use procraft_engine::brush::GrainMode;
     use procraft_engine::stand_ins::{halftone_lattice, stock_shape};
+    use procraft_engine::textures::grain;
 
     #[test]
     fn a_stock_tip_of_one_curved_stroke_stands_in_as_our_hook() {
@@ -3530,6 +3568,35 @@ mod tests {
             grain_for(&Texture::Stock { name: "Willow-Grain.jpg".into(), inverted: false }, None).0,
             Some(grain::CHARCOAL)
         );
+    }
+
+    #[test]
+    fn missing_stock_grains_use_native_1024_tiles_and_stock_images_take_precedence() {
+        let mystery = Texture::Stock { name: "Missing-Unique-Grain.png".into(), inverted: false };
+        let (index, Some(source)) = grain_for(&mystery, None) else { panic!("a missing grain has a stand-in") };
+        assert_eq!(index, Some(grain::MOTTLED));
+        assert_eq!(source.pixels.shared().len(), 1024 * 1024);
+
+        let paper = Texture::Drawn(StandIn {
+            pick: Pick::Ours(Some(grain::PAPER)),
+            key: textures::stock_key("Missing-Paper-Grain.png"),
+            inverted: false,
+        });
+        let (index, Some(source)) = grain_for(&paper, None) else { panic!("a period-capable grain has a stand-in") };
+        assert_eq!(index, Some(grain::PAPER));
+        assert_eq!(
+            source.pixels.shared().as_slice(),
+            textures::grain_at_periods(grain::PAPER, 1024, crate::stand_ins::STAND_IN_GRAIN_PERIODS)
+                .expect("paper supports periods")
+                .as_slice()
+        );
+
+        let stock = Texture::Stock { name: "OSB.jpg".into(), inverted: false };
+        let key = textures::stock_key("OSB.jpg");
+        let artwork = stock_images::source(key, false).expect("bundled stock image");
+        let (_, Some(source)) = grain_for(&stock, None) else { panic!("stock grain artwork") };
+        assert_eq!(source.id, artwork.id);
+        assert_eq!(source.pixels.most_side(), 2048);
     }
 
     #[test]
