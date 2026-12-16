@@ -17,15 +17,14 @@ pub(crate) const STAND_IN_GRAIN_PERIODS: u32 = 4;
 pub(crate) fn blank_grain(inverted: bool) -> (Option<u32>, Option<procraft_engine::brush::Source>) {
     use procraft_engine::brush::Source;
 
-    static BLANK: std::sync::LazyLock<[Source; 2]> = std::sync::LazyLock::new(|| {
+    static BLANK: std::sync::LazyLock<[Option<Source>; 2]> = std::sync::LazyLock::new(|| {
         [false, true].map(|inverted| {
             let fill = if inverted { 0 } else { 255 };
             Source::new(vec![fill; procraft_engine::textures::TEXTURE_SIZE.pow(2)])
-                .expect("a blank grain is texture size")
-                .standing_in_for(procraft_engine::textures::stock_key(BLANK_GRAIN))
+                .map(|source| source.standing_in_for(procraft_engine::textures::stock_key(BLANK_GRAIN)))
         })
     });
-    (None, Some(BLANK[usize::from(inverted)].clone()))
+    (None, BLANK.get(usize::from(inverted)).cloned().flatten())
 }
 
 #[cfg(test)]
