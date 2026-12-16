@@ -1101,7 +1101,7 @@ impl Brush {
         {
             let share = crate::textures::OCTAVE_SHARE;
             if self.grain.mode == GrainMode::Moving {
-                return 1.0;
+                return share;
             }
             return width * self.grain.file_scale() / std::f32::consts::SQRT_2 * share / self.grain.scale.max(1e-3);
         }

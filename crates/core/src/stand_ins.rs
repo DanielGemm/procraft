@@ -151,11 +151,20 @@ mod tests {
             let Some(key) = source.stand_in_for else { continue };
             let Some(width) = textures::measured_stand_in_width(key) else { continue };
             assert!(b.grain.image.is_some(), "{}", b.name);
+            // Worn paper draws on its octaves as a quarter-share tile, so a brush naming it
+            // moves and fixes at that share of the stock image's width.
+            let share = if b.grain.image == Some(textures::grain::WORN) { textures::OCTAVE_SHARE } else { 1.0 };
             if b.grain.mode == GrainMode::Moving {
-                assert!((b.grain_tile() - b.grain.scale).abs() <= 1e-3 * b.grain.scale.max(1.0), "{}", b.name);
+                let tile = b.grain.scale * share;
+                assert!(
+                    (b.grain_tile() - tile).abs() <= 1e-3 * tile.max(1.0),
+                    "{}: {} against {tile}",
+                    b.name,
+                    b.grain_tile()
+                );
                 moving += 1;
             } else {
-                let tile = width * b.grain.file_scale() / std::f32::consts::SQRT_2;
+                let tile = width * b.grain.file_scale() / std::f32::consts::SQRT_2 * share;
                 assert!(
                     (b.grain_tile() - tile).abs() <= 1e-3 * tile.max(1.0),
                     "{}: {} against {tile}",
