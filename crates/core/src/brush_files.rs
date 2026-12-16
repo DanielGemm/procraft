@@ -25,7 +25,7 @@ const IMPORTED: &str = "Imported";
 /// The size of the preview a brush file carries: the sample stroke's canvas, whole.
 const THUMBNAIL: (u32, u32) = (procraft_engine::preview::CANVAS.0 as u32, procraft_engine::preview::CANVAS.1 as u32);
 
-/// The most a brush file's picture may decode to (8192 Ã— 8192 in colour), bytes.
+/// The most a brush file's picture may decode to (8192 × 8192 in colour), bytes.
 const MOST_PNG_BYTES: usize = 256 << 20;
 
 /// A Photoshop preset's most size (as brush files keep it) for each pixel of its tip: 3.28% of
@@ -4754,7 +4754,7 @@ mod tests {
 
     #[test]
     fn an_image_becomes_a_texture() {
-        // a 4 Ã— 4 grey PNG: white on the left half
+        // a 4 × 4 grey PNG: white on the left half
         let px: Vec<u8> = (0..16).map(|i| if i % 4 < 2 { 255 } else { 0 }).collect();
         let mut png_bytes = Vec::new();
         let mut e = png::Encoder::new(&mut png_bytes, 4, 4);
