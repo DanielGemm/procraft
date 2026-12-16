@@ -173,15 +173,27 @@ mod tests {
                 );
                 fixed += 1;
             }
-            let most = match textures::stock_grain_marks_of(key) {
-                Some(_) => {
-                    marked += 1;
-                    sharpest(Some(width.round() as usize))
-                }
-                None => {
-                    let side = textures::spectral_stand_in(key).map_or(TEXTURE_SIZE, |s| s.side);
-                    sharpest(Some(width.round() as usize)).min(side.max(TEXTURE_SIZE))
-                }
+            let image = b.grain.image.expect("the grain was drawn");
+            let tones = textures::stock_grain_tones_of(key);
+            // The engine's order of pictures in `stand_ins::drawn_grain_at_periods`: worn paper
+            // and fixed patterns keep their own drawings instead of a measured spectrum.
+            let most = if textures::stock_grain_marks_of(key).is_some() {
+                marked += 1;
+                sharpest(Some(width.round() as usize))
+            } else if let Some(spectrum) = textures::spectral_stand_in(key)
+                && image != textures::grain::WORN
+                && !textures::drawn_to_stock_size(image)
+            {
+                sharpest(Some(spectrum.width.round() as usize)).min(spectrum.side.max(TEXTURE_SIZE))
+            } else if textures::drawn_by_octaves(image)
+                && let Some((octave_width, _)) = textures::stock_grain_octaves_of(key)
+                && tones.is_some()
+            {
+                sharpest(Some((octave_width * share).round() as usize))
+            } else if image < textures::GRAIN_COUNT && (textures::drawn_to_stock_size(image) || tones.is_some()) {
+                if textures::grain_sharpens(image) { sharpest(textures::stock_grain_side(key)) } else { TEXTURE_SIZE }
+            } else {
+                panic!("{}: grain {image} has no picture", b.name);
             };
             assert_eq!(source.pixels.most_side(), most, "{}", b.name);
         }
