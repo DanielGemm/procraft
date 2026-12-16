@@ -286,15 +286,18 @@ pub fn drawn_grain_at_periods(s: &StandIn, base: usize, periods: u32) -> (Option
         let most = sharpest(Some(marks.width.round() as usize));
         let source = drawn(GRAIN, s, base, most, move |side| Some(invert(textures::marks_grain_at(&marks, side))));
         (Some(source), 1)
-    } else if let (Some(spectrum), Some(tones)) = (textures::spectral_stand_in(key), tones) {
+    } else if let (Some(spectrum), Some(tones)) = (textures::spectral_stand_in(key), tones)
+        && i != grain::WORN
+        && !textures::drawn_to_stock_size(i)
+    {
         // a grain whose spectrum was measured: noise of ours as strong at each size and way as the
         // stock image is, with its tones, tiled at that image's own proportions (a big picture too,
         // as big as the image, as far as it was measured); its frequencies are the image's own,
-        // so drawn with one period
+        // so drawn with one period. Worn paper keeps the octave drawing below (whose 1024 picture
+        // matches its tile), and a pattern laid out at fixed places keeps that pattern.
         let most = sharpest(Some(spectrum.width.round() as usize)).min(spectrum.side.max(TEXTURE_SIZE));
-        let source = drawn(GRAIN, s, base, most, move |side| {
-            Some(invert(textures::spectral_grain_at(&spectrum, &tones, side)))
-        });
+        let source =
+            drawn(GRAIN, s, base, most, move |side| Some(invert(textures::spectral_grain_at(&spectrum, &tones, side))));
         (Some(source), 1)
     } else if textures::drawn_by_octaves(i)
         && let (Some((width, octaves)), Some(tones)) = (textures::stock_grain_octaves_of(key), tones)

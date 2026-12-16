@@ -1082,8 +1082,12 @@ impl Brush {
         let (Some(stock), Some(index)) = (stock, self.grain.image) else { return 1.0 };
         // a grain drawn from the stock image's measurements (its spectrum or its marks): at that
         // image's own proportions, as a pattern drawn to them is (fixed to the canvas, as wide as it
-        // times the file's scale over root two; moving, read as the image is stamp by stamp)
-        if let Some(width) = crate::textures::measured_stand_in_width(stock) {
+        // times the file's scale over root two; moving, read as the image is stamp by stamp). Worn
+        // paper is drawn by its octaves below (the same picture `stand_ins::drawn_grain_at_periods`
+        // chooses for it), so its tile comes from those.
+        if index != crate::textures::grain::WORN
+            && let Some(width) = crate::textures::measured_stand_in_width(stock)
+        {
             if self.grain.mode == GrainMode::Moving {
                 return 1.0;
             }
